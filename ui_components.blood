@@ -1231,39 +1231,73 @@ priv fn draw_np_dynamic_lyrics(mut v: ui.View<Msg>, mut s: AppState, p: Material
 
 priv fn draw_np_related(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPalette) {
     let muted = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.text_muted) })
-    let hdr = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_BOLD), color: .Some(p.text) })
+    let hdr = v.style(ui.Style { font: ui.Font.sized(15.5, ui.FACE_BOLD), color: .Some(p.text) })
+    let row_st = v.style(ui.Style { hover_bg: .Some(p.hover), radius: 8.0, pad: ui.Insets.xy(8.0, 6.0) })
+    let t_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_MEDIUM), color: .Some(p.text) })
     v.scroll("rel_scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
-        if s.related_sections.is_empty() {
+        if s.related_loading && s.related_sections.is_empty() {
             v.text("em", "Loading related tracks & similar artists from YouTube Music...", muted)
+        } else if s.related_sections.is_empty() {
+            v.text("em", "No related tracks available for this song.", muted)
         } else {
             let n_sec = s.related_sections.len()
             for si in 0..n_sec {
                 let sec = s.related_sections[si].clone()
+                if sec.items.is_empty() { continue }
                 v.text("rh_${si}", sec.title, hdr)
-                let cnt = std.num.min<u64>(sec.items.len(), 8)
+                let cnt = std.num.min<u64>(sec.items.len(), 10)
                 for ii in 0..cnt {
                     match sec.items[ii] {
                         .Track { song } => song_row(mut v, "rs_${si}_${ii}", mut s, p, song.clone(), .None)
                         .Album { album } => {
-                            let row_st = v.style(ui.Style { hover_bg: .Some(p.hover), radius: 8.0, pad: ui.Insets.xy(8.0, 6.0) })
-                            let t_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_MEDIUM), color: .Some(p.text) })
                             v.row("ra_${si}_${ii}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }) { mut v =>
                                 if v.hover_within(v.scope_id()) {
                                     s.pointer_hovered = true
                                     s.hovered_context = .Some(ContextTarget.Album { album: album.clone() })
                                 }
                                 v.on_click(Msg.OpenAlbum { browse_id: album.browse_id.clone() })
-                                art_tile(mut v, "a", mut s, album.thumbnail_url, album.title, 40.0, 6.0, false)
+                                art_tile(mut v, "a", mut s, album.thumbnail_url, album.title, 42.0, 6.0, false)
                                 v.col("m", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                                    v.text("t", album.title, t_st)
-                                    v.text("s", "Album · ${album.artist}", muted)
+                                    v.text("t", trunc_text(album.title, 42), t_st)
+                                    let sub = if album.artist.is_empty() { "Album" } else { "Album · ${album.artist}" }
+                                    v.text("s", trunc_text(sub, 44), muted)
                                 }
                             }
                         }
-                        _ => {}
+                        .Playlist { playlist } => {
+                            v.row("rp_${si}_${ii}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }) { mut v =>
+                                if v.hover_within(v.scope_id()) {
+                                    s.pointer_hovered = true
+                                    s.hovered_context = .Some(ContextTarget.Playlist { playlist: playlist.clone() })
+                                }
+                                v.on_click(Msg.OpenPlaylist { id: playlist.id.clone(), is_local: false })
+                                art_tile(mut v, "a", mut s, playlist.thumbnail_url, playlist.title, 42.0, 6.0, false)
+                                v.col("m", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                    v.text("t", trunc_text(playlist.title, 42), t_st)
+                                    let sub = if playlist.song_count.is_empty() { "Playlist" } else { "Playlist · ${playlist.song_count}" }
+                                    v.text("s", trunc_text(sub, 44), muted)
+                                }
+                            }
+                        }
+                        .Artist { artist } => {
+                            v.row("rr_${si}_${ii}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }) { mut v =>
+                                if v.hover_within(v.scope_id()) {
+                                    s.pointer_hovered = true
+                                    s.hovered_context = .Some(ContextTarget.Artist { artist: artist.clone() })
+                                }
+                                v.on_click(Msg.OpenArtist { browse_id: artist.browse_id.clone() })
+                                art_tile(mut v, "a", mut s, artist.thumbnail_url, artist.name, 42.0, 21.0, true)
+                                v.col("m", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                    v.text("t", trunc_text(artist.name, 42), t_st)
+                                    let sub = if artist.subscribers.is_empty() { "Artist" } else { artist.subscribers.clone() }
+                                    v.text("s", trunc_text(sub, 44), muted)
+                                }
+                            }
+                        }
                     }
                 }
             }
+            v.spacer("rel_end", .Fill, .Fixed { pt: 28.0 })
         }
     }
 }

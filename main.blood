@@ -464,6 +464,7 @@ priv fn restore_playback_session(
                 quality: s.settings.audio_quality
                 cookie: s.settings.cookie.clone()
             })
+            s.related_loading = true
             let _ = jobs.try_send(WorkerJob.FetchRelated { video_id: sid.clone(), cookie: s.settings.cookie.clone() })
         }
         if s.settings.lyrics_enabled {
@@ -692,10 +693,14 @@ priv fn start_playing_song(
     // Fetch Related tracks & Auto-Radio for YouTube tracks
     if !sid.starts_with("local:") {
         s.related_sections.clear()
+        s.related_loading = true
         let _ = jobs.try_send(WorkerJob.FetchRelated { video_id: sid.clone(), cookie: s.settings.cookie.clone() })
         if s.settings.auto_radio && s.queue.len() <= 1 {
             let _ = jobs.try_send(WorkerJob.FetchRadio { video_id: sid, cookie: s.settings.cookie.clone() })
         }
+    } else {
+        s.related_sections.clear()
+        s.related_loading = false
     }
 }
 
@@ -1608,7 +1613,16 @@ priv fn handle_msg(
                 s.full_player_open = false
             }
         }
-        .SetNowPlayingTab { tab } => { s.now_playing_tab = tab; save_playback_session(s) }
+        .SetNowPlayingTab { tab } => {
+            s.now_playing_tab = tab
+            if tab == .Related && s.related_sections.is_empty() && !s.related_loading {
+                if s.current_song is .Some(cs) && !cs.id.starts_with("local:") {
+                    s.related_loading = true
+                    let _ = jobs.try_send(WorkerJob.FetchRelated { video_id: cs.id.clone(), cookie: s.settings.cookie.clone() })
+                }
+            }
+            save_playback_session(s)
+        }
         .ToggleQueueSidebar => {
             s.settings.show_queue_sidebar = !s.settings.show_queue_sidebar
             let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
@@ -2204,6 +2218,7 @@ priv fn drain_worker_events(
                         }
                     }
                     .RelatedLoaded { sections } => {
+                        s.related_loading = false
                         prefetch_sections_art(mut s, sections.view_of(), art_tx)
                         s.related_sections = move sections
                     }

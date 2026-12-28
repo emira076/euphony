@@ -866,6 +866,13 @@ priv fn parse_browse_sections(raw: [u8]) -> Vec<HomeSection> {
     let sections: Vec<HomeSection> = []
     let c = std.json.Cursor.new(raw)
 
+    // 1. Direct `contents.sectionListRenderer.contents` (used by Related `MPTRt_...` browse responses!)
+    if cursor_opt_path3(c, "contents", "sectionListRenderer", "contents") is .Some(direct_ro) {
+        parse_shelf_list(direct_ro, mut sections)
+        if !sections.is_empty() { return sections }
+    }
+
+    // 2. Standard `contents.singleColumnBrowseResultsRenderer.tabs[0].tabRenderer.content.sectionListRenderer`
     let tabs_opt = cursor_opt_path3(c, "contents", "singleColumnBrowseResultsRenderer", "tabs")
     let .Some(tabs_ro) = tabs_opt else { return sections }
     let tabs = tabs_ro
@@ -1995,4 +2002,13 @@ priv fn strip_ext(name: str) -> str {
         .Some(idx) => if idx > 0 { name[0..idx].clone() } else { name.clone() }
         .None => name.clone()
     }
+}
+
+test "parse Related MPTRt direct sectionListRenderer browse response" {
+    let raw = r#"{"contents":{"sectionListRenderer":{"contents":[{"musicCarouselShelfRenderer":{"header":{"musicCarouselShelfBasicHeaderRenderer":{"title":{"runs":[{"text":"You might also like"}]}}},"contents":[{"musicResponsiveListItemRenderer":{"flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Favela","navigationEndpoint":{"watchEndpoint":{"videoId":"abc12345678"}}}]}}},{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Logic"}]}}}]}}]}},{"musicCarouselShelfRenderer":{"header":{"musicCarouselShelfBasicHeaderRenderer":{"title":{"runs":[{"text":"Similar artists"}]}}},"contents":[{"musicTwoRowItemRenderer":{"title":{"runs":[{"text":"J. Cole"}]},"subtitle":{"runs":[{"text":"15M subscribers"}]},"navigationEndpoint":{"browseEndpoint":{"browseId":"UC123456","browseEndpointContextSupportedConfigs":{"browseEndpointContextMusicConfig":{"pageType":"MUSIC_PAGE_TYPE_ARTIST"}}}}}}]}}]}}}"#
+    let b = std.bytes.of_str(raw)
+    let secs = parse_browse_sections(b.view_of())
+    assert secs.len() == 2
+    assert secs[0].title == "You might also like" && secs[0].items.len() == 1
+    assert secs[1].title == "Similar artists" && secs[1].items.len() == 1
 }
