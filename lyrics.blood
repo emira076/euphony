@@ -98,6 +98,7 @@ priv fn dur_diff_sec(a: u64, b: u64) -> u64 {
 }
 
 /// Fetches lyrics from a specific user-chosen provider, or runs the smart Auto cascade.
+/// Checks `win_track_gen()` between every stage so spam-skipping aborts stale network fetches immediately!
 pub fn fetch_lyrics_for_provider(
     song_id: str,
     title: str,
@@ -107,10 +108,14 @@ pub fn fetch_lyrics_for_provider(
     local_path: str,
     provider: LyricsProvider,
     cookie: str,
-) -> LyricsDoc needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    track_gen: i32,
+) -> LyricsDoc needs { http.Client, std.sys.Fs, std.sys.Clock, WindowNative } {
+    if track_gen > 0i32 && win_track_gen() != track_gen {
+        return LyricsDoc { song_id: song_id.clone() }
+    }
     let clean_artist = clean_artist_name(artist)
     match provider {
-        .Auto => fetch_lyrics_best(song_id, title, artist, album, duration_sec, local_path, cookie)
+        .Auto => fetch_lyrics_best(song_id, title, artist, album, duration_sec, local_path, cookie, track_gen)
         .AppleTtml => {
             let d = fetch_lyrics_binimum(song_id, title, clean_artist, duration_sec)
             if !d.lines.is_empty() { d } else { LyricsDoc { song_id: song_id.clone(), source: "Apple TTML (Not found)" } }
@@ -153,6 +158,10 @@ pub fn fetch_lyrics_for_provider(
 /// 5. BetterLyrics (`lyrics-api.boidu.dev/getLyrics` -> Apple Music TTML!)
 /// 6. LRCLIB strict `/api/search` (validated title + artist + tight duration tolerance <= 7s!)
 /// 7. Plain full-text failsafe: LRCLIB `plainLyrics` -> YouTube Music official `MPLYt_...` lyrics!
+priv fn lyrics_gen_stale(track_gen: i32) -> bool needs { WindowNative } {
+    track_gen > 0i32 && win_track_gen() != track_gen
+}
+
 pub fn fetch_lyrics_best(
     song_id: str,
     title: str,
@@ -161,7 +170,10 @@ pub fn fetch_lyrics_best(
     duration_sec: u64,
     local_path: str,
     cookie: str,
-) -> LyricsDoc needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    track_gen: i32,
+) -> LyricsDoc needs { http.Client, std.sys.Fs, std.sys.Clock, WindowNative } {
+    if lyrics_gen_stale(track_gen) { return LyricsDoc { song_id: song_id.clone() } }
+
     // 1. Local sidecar .ttml / .lrc
     if !local_path.is_empty() {
         let base = strip_file_ext(local_path)
@@ -190,6 +202,7 @@ pub fn fetch_lyrics_best(
 
     // 2. Unison crowdsourced TTML keyed directly by YouTube `videoId` (0% mismatch risk, exact audio offset!)
     if !song_id.is_empty() && !song_id.starts_with("local:") {
+        if lyrics_gen_stale(track_gen) { return LyricsDoc { song_id: song_id.clone() } }
         let uni_doc = fetch_lyrics_unison(song_id)
         if uni_doc.has_word_sync && !uni_doc.lines.is_empty() { return uni_doc }
         if uni_doc.synced && !uni_doc.lines.is_empty() { best_synced = .Some(move uni_doc) }
@@ -197,6 +210,7 @@ pub fn fetch_lyrics_best(
 
     // 3. Binimum Apple Music TTML (`lyricsUrl` -> `lrc.red`, strict title + artist + duration <= 7s!)
     if !clean_artist.is_empty() {
+        if lyrics_gen_stale(track_gen) { return LyricsDoc { song_id: song_id.clone() } }
         let bin_doc = fetch_lyrics_binimum(song_id, title, clean_artist, duration_sec)
         if bin_doc.has_word_sync && !bin_doc.lines.is_empty() { return bin_doc }
         if bin_doc.synced && !bin_doc.lines.is_empty() && best_synced is .None {
@@ -205,12 +219,14 @@ pub fn fetch_lyrics_best(
     }
 
     // 4. LRCLIB (exact `/api/get`, strict `/api/search`, niche combined `q=` query, AND instrumental detection!)
+    if lyrics_gen_stale(track_gen) { return LyricsDoc { song_id: song_id.clone() } }
     let lrc_doc = fetch_lyrics_lrclib(song_id, title, clean_artist, duration_sec) catch { _ => LyricsDoc { song_id: song_id.clone() } }
     if lrc_doc.has_word_sync && !lrc_doc.lines.is_empty() { return lrc_doc }
     if lrc_doc.is_instrumental && best_synced is .None { return lrc_doc }
 
     // 5. BetterLyrics (`lyrics-api.boidu.dev` TTML — strictly duration-verified so niche tracks never fuzzy-mismatch!)
     if !clean_artist.is_empty() && duration_sec > 0 {
+        if lyrics_gen_stale(track_gen) { return LyricsDoc { song_id: song_id.clone() } }
         let bl_doc = fetch_lyrics_betterlyrics(song_id, title, clean_artist, album, duration_sec)
         if bl_doc.has_word_sync && !bl_doc.lines.is_empty() { return bl_doc }
         if bl_doc.synced && !bl_doc.lines.is_empty() && best_synced is .None {
@@ -225,6 +241,7 @@ pub fn fetch_lyrics_best(
     // 6. FAILSAFE: Clean non-dynamic full lyrics (never leave the user empty OR show wrong-tempo lyrics!)
     if !lrc_doc.lines.is_empty() { return lrc_doc }
     if !song_id.is_empty() && !song_id.starts_with("local:") {
+        if lyrics_gen_stale(track_gen) { return LyricsDoc { song_id: song_id.clone() } }
         let ytm_txt = fetch_ytm_official_lyrics(song_id, cookie)
         if !ytm_txt.is_empty() {
             return LyricsDoc {

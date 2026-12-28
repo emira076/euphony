@@ -514,29 +514,48 @@ pub fn draw_library_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPale
                     }
                 }
                 .Songs | .Uploads => {
-                    let songs: Vec<Song> = []
+                    // Zero-clone counting & bounded visible slice (never clones 1,300+ songs per frame!)
+                    let total_songs: u64 = 0
                     if s.library_source != .LocalComputer {
-                        for cs in s.cloud.liked_songs { songs.push(cs.clone()) }
+                        total_songs += s.cloud.liked_songs.len()
                         for ls in s.library_songs {
-                            if !ls.id.starts_with("local:") { songs.push(ls.clone()) }
+                            if !ls.id.starts_with("local:") { total_songs += 1 }
                         }
                     }
                     if s.library_source != .YouTubeMusic {
-                        for loc in s.local_songs { songs.push(loc.clone()) }
+                        total_songs += s.local_songs.len()
                     }
-                    if songs.is_empty() {
+                    if total_songs == 0 {
                         v.text("empty", "No songs in your library yet. Sign in with Google, play songs, or add a local music folder.", muted)
                     } else {
+                        let shown_lib = std.num.min<u64>(total_songs, s.playlist_visible_limit)
+                        let vis_songs: Vec<Song> = []
+                        if s.library_source != .LocalComputer {
+                            let take_lk = std.num.min<u64>(s.cloud.liked_songs.len(), shown_lib)
+                            for i in 0..take_lk { vis_songs.push(s.cloud.liked_songs[i].clone()) }
+                            if vis_songs.len() < shown_lib {
+                                for ls in s.library_songs {
+                                    if !ls.id.starts_with("local:") {
+                                        vis_songs.push(ls.clone())
+                                        if vis_songs.len() >= shown_lib { break }
+                                    }
+                                }
+                            }
+                        }
+                        if s.library_source != .YouTubeMusic && vis_songs.len() < shown_lib {
+                            let rem = shown_lib - vis_songs.len()
+                            let take_loc = std.num.min<u64>(s.local_songs.len(), rem)
+                            for i in 0..take_loc { vis_songs.push(s.local_songs[i].clone()) }
+                        }
                         let play_st = v.style(ui.Style { bg: .Some(p.pill_active_bg), color: .Some(p.pill_active_fg), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), radius: 14.0, corners: .Capsule, pad: ui.Insets.xy(14.0, 6.0) })
                         v.row("s_acts", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                            v.button_styled("pa", "Play All (${songs.len()})", play_st, Msg.PlayLibrarySongs { shuffle: false })
+                            v.button_styled("pa", "Play All (${total_songs})", play_st, Msg.PlayLibrarySongs { shuffle: false })
                             v.button_styled("sh", if s.settings.true_shuffle { "True Shuffle" } else { "Shuffle" }, play_st, Msg.PlayLibrarySongs { shuffle: true })
                         }
-                        let shown_lib = std.num.min<u64>(songs.len(), s.playlist_visible_limit)
-                        for i in 0..shown_lib {
-                            song_row(mut v, "ls_${i}", mut s, p, songs[i], .Some(i + 1))
+                        for i in 0..vis_songs.len() {
+                            song_row_with_play(mut v, "ls_${i}", mut s, p, vis_songs[i], .Some(i + 1), Msg.PlayFromLibrary { index: i })
                         }
-                        if songs.len() > shown_lib {
+                        if total_songs > shown_lib {
                             let more_st = v.style(ui.Style {
                                 bg: .Some(p.surface_container)
                                 hover_bg: .Some(p.surface_elevated)
@@ -548,7 +567,7 @@ pub fn draw_library_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPale
                             })
                             v.row("lib_more", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .Center, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
                                 mark_pointer(mut v, mut s)
-                                v.button_styled("lm_btn", "Show 150 more (showing ${shown_lib} of ${songs.len()})", more_st, Msg.PlaylistLoadMore)
+                                v.button_styled("lm_btn", "Show 100 more (showing ${shown_lib} of ${total_songs})", more_st, Msg.PlaylistLoadMore)
                             }
                         }
                     }
@@ -657,7 +676,7 @@ pub fn draw_local_files_screen(mut v: ui.View<Msg>, mut s: AppState, p: Material
                 let n = s.local_songs.len()
                 for i in 0..n {
                     let ls = s.local_songs[i].clone()
-                    song_row(mut v, "lf_${i}", mut s, p, ls, .Some(i + 1))
+                    song_row_with_play(mut v, "lf_${i}", mut s, p, ls, .Some(i + 1), Msg.PlayFromLocal { index: i })
                 }
             }
         }
@@ -825,12 +844,12 @@ pub fn draw_album_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPalett
                         }
                         v.row("b", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
                             v.button_styled("p", "Play", play_st, Msg.PlayAlbumAll { shuffle: false })
-                            v.button_styled("s", "Shuffle", shuf_st, Msg.PlayAlbumAll { shuffle: true })
+                            v.button_styled("s", if s.settings.true_shuffle { "True Shuffle" } else { "Shuffle" }, shuf_st, Msg.PlayAlbumAll { shuffle: true })
                         }
                     }
                 }
                 for i in 0..detail.songs.len() {
-                    song_row(mut v, "at_${i}", mut s, p, detail.songs[i].clone(), .Some(i + 1))
+                    song_row_with_play(mut v, "at_${i}", mut s, p, detail.songs[i].clone(), .Some(i + 1), Msg.PlayFromAlbum { index: i })
                 }
                 v.spacer("end", .Fill, .Fixed { pt: 24.0 })
             }
@@ -932,10 +951,11 @@ pub fn draw_artist_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPalet
                                 v.text("l", "Play", pt_st)
                             }
                             v.row("shuf_b", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: sec_pill }) { mut v =>
+                                mark_pointer(mut v, mut s)
                                 v.on_click(Msg.PlayArtistShuffle)
                                 icon_shuffle(mut v, "ic", 15.0, p.text)
                                 let st_t = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(p.text) })
-                                v.text("l", "Shuffle", st_t)
+                                v.text("l", if s.settings.true_shuffle { "True Shuffle" } else { "Shuffle" }, st_t)
                             }
                             v.row("rad_b", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: sec_pill }) { mut v =>
                                 v.on_click(Msg.StartArtistRadio)
@@ -973,7 +993,7 @@ pub fn draw_artist_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPalet
                             popover_divider(mut v, "td0")
                             let limit = if s.artist_show_all_songs { detail.songs.len() } else { std.num.min<u64>(detail.songs.len(), 5) }
                             for i in 0..limit {
-                                song_row(mut v, "as_${i}", mut s, p, detail.songs[i].clone(), .Some(i + 1))
+                                song_row_with_play(mut v, "as_${i}", mut s, p, detail.songs[i].clone(), .Some(i + 1), Msg.PlayFromArtist { index: i })
                             }
                             if detail.songs.len() > 5 {
                                 let more_st = v.style(ui.Style {
@@ -1078,14 +1098,19 @@ pub fn draw_playlist_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPal
     let muted = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.text_muted) })
     if s.detail_loading { v.text("ld", "Loading playlist...", muted); return }
     let .Some(detail_ro) = s.current_playlist else { v.text("em", "No playlist selected.", muted); return }
-    let detail = detail_ro.clone()
+    // Copy ONLY lightweight metadata + the bounded visible slice (ZERO 1,300-song per-frame heap cloning!)
+    let pl_meta = detail_ro.playlist.clone()
+    let total_tracks = detail_ro.songs.len()
+    let shown_pl = std.num.min<u64>(total_tracks, s.playlist_visible_limit)
+    let vis_songs: Vec<Song> = []
+    for i in 0..shown_pl {
+        vis_songs.push(detail_ro.songs[i].clone())
+    }
     let page_w = effective_page_width(s)
     let show_album_col = page_w >= 760.0
 
-    // Calculate total playlist duration (e.g. "63 songs · 3h 50m")
-    let total_sec: u64 = 0
-    for sn in detail.songs { total_sec += sn.duration_sec }
-    let total_min = total_sec / 60
+    // Precomputed total playlist duration (zero O(N) loop per frame!)
+    let total_min = s.playlist_total_sec / 60
     let dur_str = if total_min >= 60 {
         "${total_min / 60}h ${total_min % 60}m"
     } else if total_min > 0 {
@@ -1094,13 +1119,13 @@ pub fn draw_playlist_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPal
         ""
     }
     let count_meta = if !dur_str.is_empty() {
-        "${detail.songs.len()} songs · ${dur_str}"
+        "${total_tracks} songs · ${dur_str}"
     } else {
-        "${detail.songs.len()} songs"
+        "${total_tracks} songs"
     }
 
     // Ambient hero tint derived from the playlist cover's dominant seed color (exact Maple reference!)
-    let pl_seed = s.art_seeds.lookup(canonical_art_key(detail.playlist.thumbnail_url)) ?? s.active_seed
+    let pl_seed = s.art_seeds.lookup(canonical_art_key(pl_meta.thumbnail_url)) ?? s.active_seed
     let hero_bg = if p.is_dark {
         ui.Color.srgb(
             std.num.clamp<u64>((pl_seed.r.to_u64() * 26) / 100 + 18, 18, 68).to_u8(),
@@ -1157,14 +1182,14 @@ pub fn draw_playlist_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPal
                 // 1. Maple Ambient-Tinted Playlist Hero Banner
                 v.row("hero", ui.Box { w: .Fill, h: .Hug, gap: 22.0, align: .End, style: hero_st }) { mut v =>
                     if v.hover_within(v.scope_id()) {
-                        s.hovered_context = .Some(ContextTarget.Playlist { playlist: detail.playlist.clone() })
+                        s.hovered_context = .Some(ContextTarget.Playlist { playlist: pl_meta.clone() })
                     }
-                    art_tile(mut v, "c", mut s, detail.playlist.thumbnail_url, detail.playlist.title, 176.0, 10.0, false)
+                    art_tile(mut v, "c", mut s, pl_meta.thumbnail_url, pl_meta.title, 176.0, 10.0, false)
                     v.col("m", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                        v.text("t", detail.playlist.title, title_st)
-                        let author_line = if detail.playlist.author.is_empty() { "Playlist" } else { "Playlist · ${detail.playlist.author}" }
+                        v.text("t", pl_meta.title, title_st)
+                        let author_line = if pl_meta.author.is_empty() { "Playlist" } else { "Playlist · ${pl_meta.author}" }
                         v.text("au", author_line, sub_st)
-                        let live_meta = if s.playlist_loading_more { "${count_meta} · Loading full playlist..." } else { count_meta }
+                        let live_meta = if s.playlist_loading_more { "${count_meta} · Syncing remaining songs..." } else { count_meta }
                         v.text("cnt", live_meta, muted)
                         v.spacer("bs", .Fill, .Fixed { pt: 6.0 })
                         v.row("b", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
@@ -1182,10 +1207,18 @@ pub fn draw_playlist_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPal
                                 let st_t = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_MEDIUM), color: .Some(p.text) })
                                 v.text("l", if s.settings.true_shuffle { "True Shuffle" } else { "Shuffle" }, st_t)
                             }
-                            if !detail.songs.is_empty() {
+                            if !pl_meta.is_local {
+                                v.row("rf", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: shuf_pill }) { mut v =>
+                                    mark_pointer(mut v, mut s)
+                                    v.on_click(Msg.RefreshOpenPlaylist)
+                                    let rf_t = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(p.text_secondary) })
+                                    v.text("l", "Sync", rf_t)
+                                }
+                            }
+                            if !vis_songs.is_empty() {
                                 v.col("dl", ui.Box { w: .Hug, h: .Hug, style: icon_pill }) { mut v =>
                                     mark_pointer(mut v, mut s)
-                                    v.on_click(Msg.DownloadSong { song: detail.songs[0].clone() })
+                                    v.on_click(Msg.DownloadSong { song: vis_songs[0].clone() })
                                     icon_download(mut v, "ic", 18.0, p.text_secondary, false)
                                 }
                             }
@@ -1194,8 +1227,6 @@ pub fn draw_playlist_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPal
                 }
 
                 // 2. Bordered Multi-Column Track Table (# | Title | Artist | Album | Length)
-                // Windowed rendering (`playlist_visible_limit`) keeps 2,500+ song Liked Music playlists buttery 60 FPS!
-                let shown_pl = std.num.min<u64>(detail.songs.len(), s.playlist_visible_limit)
                 v.col("pl_tbl", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: table_card }) { mut v =>
                     v.row("th", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
                         v.col("c0", ui.Box { w: .Fixed { pt: 28.0 }, h: .Hug, align: .Center }) { mut v => v.text("h", "#", th_st) }
@@ -1207,10 +1238,10 @@ pub fn draw_playlist_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPal
                         v.col("c4", ui.Box { w: .Fixed { pt: 76.0 }, h: .Hug, align: .End }) { mut v => v.text("h", "Length", th_st) }
                     }
                     popover_divider(mut v, "pl_d0")
-                    for i in 0..shown_pl {
-                        playlist_table_row(mut v, "ps_${i}", mut s, p, detail.songs[i].clone(), i + 1, show_album_col)
+                    for i in 0..vis_songs.len() {
+                        playlist_table_row(mut v, "ps_${i}", mut s, p, vis_songs[i].clone(), i + 1, show_album_col)
                     }
-                    if detail.songs.len() > shown_pl {
+                    if total_tracks > shown_pl {
                         let more_st = v.style(ui.Style {
                             bg: .Some(p.surface_container)
                             hover_bg: .Some(p.surface_elevated)
@@ -1222,8 +1253,8 @@ pub fn draw_playlist_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPal
                         })
                         v.row("pl_more", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .Center, pad: ui.Insets.xy(0.0, 12.0) }) { mut v =>
                             mark_pointer(mut v, mut s)
-                            v.button_styled("pm_b", "Show 150 more (showing ${shown_pl} of ${detail.songs.len()})", more_st, Msg.PlaylistLoadMore)
-                            v.button_styled("pm_a", "Show all (${detail.songs.len()})", more_st, Msg.PlaylistShowAll)
+                            v.button_styled("pm_b", "Show 100 more (showing ${shown_pl} of ${total_tracks})", more_st, Msg.PlaylistLoadMore)
+                            v.button_styled("pm_a", "Show all (${total_tracks})", more_st, Msg.PlaylistShowAll)
                         }
                     }
                 }
@@ -1324,12 +1355,14 @@ pub fn draw_settings_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPal
                                 }
 
                                 v.col("c_flow", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
-                                    v.text("h", "Playback & Queue Behavior", sub_h)
+                                    v.text("h", "Playback, Hotkeys & Queue Behavior", sub_h)
                                     ui.kit.switch(mut v, "sw_tshuf", "True Shuffle (Uniform full-playlist shuffle — zero YouTube algorithm bias)", s.settings.true_shuffle, Msg.ToggleTrueShuffle, tok)
-                                    ui.kit.switch(mut v, "sw_gap", "Gapless Playback (Pre-resolve next track 15s before end)", s.settings.gapless_playback, Msg.ToggleGaplessPlayback, tok)
+                                    ui.kit.switch(mut v, "sw_mhk", "Global Media Hotkeys (Keyboard & Headset Play/Pause, Next, Prev, Stop, FF/Rewind)", s.settings.media_hotkeys, Msg.ToggleMediaHotkeys, tok)
+                                    ui.kit.switch(mut v, "sw_gap", "Gapless Playback (Pre-resolve next track seamlessly)", s.settings.gapless_playback, Msg.ToggleGaplessPlayback, tok)
                                     ui.kit.switch(mut v, "sw_rad", "Autoplay / Auto-Radio (Queue similar songs when finished)", s.settings.auto_radio, Msg.ToggleAutoRadio, tok)
                                     ui.kit.switch(mut v, "sw_sil", "Skip Silence (Automatically trim quiet intros/outros)", s.settings.skip_silence, Msg.ToggleSkipSilence, tok)
                                     ui.kit.switch(mut v, "sw_nrm", "Loudness Normalization (Dynamic gain leveling)", s.settings.normalize_audio, Msg.ToggleNormalize, tok)
+                                    v.text("hk_h", "Keyboard Shortcuts: Media Keys (Global) · Space Play/Pause · Left/Right ±5s · Shift+Left/Right ±10s · Ctrl+Left/Right Prev/Next · Ctrl+Up/Down Vol · Ctrl+S Shuffle · Ctrl+R Repeat", muted)
                                 }
 
                                 v.col("c_dsp", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>

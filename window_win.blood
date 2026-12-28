@@ -7,6 +7,8 @@ shareable extern service WindowNative {
     fn toggle_maximize() = "it_win_toggle_maximize"
     fn is_maximized() -> i32 = "it_win_is_maximized"
     fn close() = "it_win_close"
+    fn hide_for_exit() = "it_win_hide_for_exit"
+    fn exit_now(code: i32) = "it_win_exit_now"
     fn poll_nav() -> i32 = "it_win_poll_nav"
     fn take_rclick() -> i32 = "it_win_take_rclick"
     fn rclick_x() -> f32 = "it_win_rclick_x"
@@ -18,6 +20,12 @@ shareable extern service WindowNative {
     fn copy_text(text: [u8]) -> i32 = "it_win_copy_text"
     fn trim_memory() = "it_win_trim_memory"
     fn run_hidden(cmd: [u8], timeout_ms: i32) -> i32 = "it_win_run_hidden"
+    fn set_lyrics_scroll_capture(active: i32) = "it_win_set_lyrics_scroll_capture"
+    fn take_lyrics_wheel() -> i32 = "it_win_take_lyrics_wheel"
+    fn set_media_hotkeys(enabled: i32) = "it_win_set_media_hotkeys"
+    fn poll_media_cmd() -> i32 = "it_win_poll_media_cmd"
+    fn bump_track_gen() -> i32 = "it_win_bump_track_gen"
+    fn track_gen() -> i32 = "it_win_track_gen"
 }
 
 pub fn win_apply_frameless() -> bool needs { WindowNative } {
@@ -42,6 +50,14 @@ pub fn win_is_maximized() -> bool needs { WindowNative } {
 
 pub fn win_close() needs { WindowNative } {
     WindowNative.close()
+}
+
+pub fn win_hide_for_exit() needs { WindowNative } {
+    WindowNative.hide_for_exit()
+}
+
+pub fn win_exit_now(code: i32) needs { WindowNative } {
+    WindowNative.exit_now(code)
 }
 
 /// Polls pending Mouse 4 / Mouse 5 (`WM_XBUTTONDOWN` / `WM_APPCOMMAND`) navigation events.
@@ -80,4 +96,32 @@ pub fn win_trim_memory() needs { WindowNative } {
 
 pub fn win_run_hidden(cmd: str, timeout_ms: i32) -> bool needs { WindowNative } {
     WindowNative.run_hidden(std.bytes.of_str(cmd).view_of(), timeout_ms) == 0i32
+}
+
+pub fn win_set_lyrics_scroll_capture(active: bool) needs { WindowNative } {
+    WindowNative.set_lyrics_scroll_capture(if active { 1i32 } else { 0i32 })
+}
+
+pub fn win_take_lyrics_wheel() -> i32 needs { WindowNative } {
+    WindowNative.take_lyrics_wheel()
+}
+
+pub fn win_set_media_hotkeys(enabled: bool) needs { WindowNative } {
+    WindowNative.set_media_hotkeys(if enabled { 1i32 } else { 0i32 })
+}
+
+/// Polls pending hardware/global Windows media key events (`WM_HOTKEY`, `WM_APPCOMMAND`, `WM_KEYDOWN`).
+/// 1=Play/Pause, 2=Play, 3=Pause, 4=Stop, 5=Next, 6=Prev, 7=FastForward(+10s), 8=Rewind(-10s).
+pub fn win_poll_media_cmd() -> i32 needs { WindowNative } {
+    WindowNative.poll_media_cmd()
+}
+
+/// Monotonically increments the active-track generation counter (lock-free atomic i32)
+/// so workers immediately abort stale lyrics, related, and HD cover fetches on rapid skips!
+pub fn win_bump_track_gen() -> i32 needs { WindowNative } {
+    WindowNative.bump_track_gen()
+}
+
+pub fn win_track_gen() -> i32 needs { WindowNative } {
+    WindowNative.track_gen()
 }

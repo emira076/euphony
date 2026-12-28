@@ -61,6 +61,7 @@ pub enum Msg {
     ToggleArtistShowAllSongs
     ToggleArtistFullBio
     PlayPlaylistAll { pub shuffle: bool }
+    RefreshOpenPlaylist
     PlaylistLoadMore
     PlaylistShowAll
     PlayAlbumById { pub browse_id: str, pub shuffle: bool }
@@ -70,9 +71,17 @@ pub enum Msg {
     // Playback
     PlaySong { pub song: Song }
     PlaySongInContext { pub songs: Vec<Song>, pub index: u64, pub context: str }
+    PlayFromPlaylist { pub index: u64 }
+    PlayFromAlbum { pub index: u64 }
+    PlayFromArtist { pub index: u64 }
+    PlayFromLibrary { pub index: u64 }
+    PlayFromLocal { pub index: u64 }
     PlaySongFromQueue { pub index: u64 }
     PlayLibrarySongs { pub shuffle: bool }
     TogglePlayPause
+    MediaPlay
+    MediaPause
+    MediaStop
     NextTrack
     PrevTrack
     SeekToRatio { pub ratio: f32 }
@@ -81,6 +90,7 @@ pub enum Msg {
     CycleRepeat
     ToggleShuffle
     SetVolume { pub vol: f32 }
+    AdjustVolume { pub delta: f32 }
     ToggleMute
     // Track Actions & Context Menu
     OpenSongContextMenu { pub song: Song, pub x: f32, pub y: f32 }
@@ -112,6 +122,7 @@ pub enum Msg {
     ToggleQueueSidebar
     TogglePlayerLyrics
     ToggleLyricsTranslation
+    LyricsRecenterNow
     SetSleepTimer { pub minutes: u64 }
     // Audio Effects
     ToggleSkipSilence
@@ -140,6 +151,7 @@ pub enum Msg {
     SetLyricsFontScale { pub scale: f32 }
     SetStartupScreen { pub screen: Screen }
     ToggleTrueShuffle
+    ToggleMediaHotkeys
     ToggleGaplessPlayback
     ToggleAutoRadio
     ToggleLyricsEnabled
@@ -206,6 +218,7 @@ pub struct AppState {
     pub account: AccountInfo = AccountInfo {}
     pub signing_in: bool = false
     pub cloud_loading: bool = false
+    pub initial_sync_sent: bool = false
     pub cloud: CloudLibraryData = CloudLibraryData {}
 
     // Dynamic Theme & Ambient Backdrop
@@ -237,8 +250,9 @@ pub struct AppState {
     pub current_album: Option<AlbumDetail> = .None
     pub current_artist: Option<ArtistDetail> = .None
     pub current_playlist: Option<PlaylistDetail> = .None
+    pub playlist_total_sec: u64 = 0
     pub playlist_loading_more: bool = false
-    pub playlist_visible_limit: u64 = 150
+    pub playlist_visible_limit: u64 = 80
     pub artist_release_filter: u8 = 0u8
     pub artist_show_all_songs: bool = false
     pub artist_show_full_bio: bool = false
@@ -289,6 +303,8 @@ pub struct AppState {
     pub active_lyrics_provider: LyricsProvider = .Auto
     pub lyrics_loading: bool = false
     pub lyrics: LyricsDoc = LyricsDoc {}
+    pub lyrics_scroll_offset: f32 = 0.0
+    pub lyrics_last_scroll_ms: i64 = 0
 
     // Sleep timer
     pub sleep_remaining_ms: i64 = 0
@@ -306,11 +322,15 @@ pub struct AppState {
     pub current_hd_art_url: str = ""
     pub current_hd_art_img: ui.ImageId = ui.ImageId.none()
     pub frame_gen: u64 = 0
+    pub active_track_gen: i32 = 1i32
+    pub play_recorded_gen: i32 = 0i32
+    pub pending_record_play: bool = false
     pub stream_retry_id: str = ""
 
     // Session persistence & toast timing
     pub last_cookie_rotate_sec: i64 = 0
     pub last_session_save_sec: i64 = 0
+    pub pending_trim_ticks: u64 = 0
     pub is_demo_mode: bool = false
     pub toast_text: str = ""
     pub toast_ticks: u64 = 0

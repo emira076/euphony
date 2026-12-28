@@ -23,6 +23,45 @@
 #define DWMWCP_ROUND 2
 #endif
 
+#ifndef MOD_NOREPEAT
+#define MOD_NOREPEAT 0x4000
+#endif
+
+#ifndef VK_MEDIA_NEXT_TRACK
+#define VK_MEDIA_NEXT_TRACK 0xB0
+#define VK_MEDIA_PREV_TRACK 0xB1
+#define VK_MEDIA_STOP       0xB2
+#define VK_MEDIA_PLAY_PAUSE 0xB3
+#endif
+
+#ifndef APPCOMMAND_MEDIA_NEXTTRACK
+#define APPCOMMAND_MEDIA_NEXTTRACK     11
+#define APPCOMMAND_MEDIA_PREVIOUSTRACK 12
+#define APPCOMMAND_MEDIA_STOP          13
+#define APPCOMMAND_MEDIA_PLAY_PAUSE    14
+#endif
+
+#ifndef APPCOMMAND_MEDIA_PLAY
+#define APPCOMMAND_MEDIA_PLAY          46
+#define APPCOMMAND_MEDIA_PAUSE         47
+#define APPCOMMAND_MEDIA_FAST_FORWARD  49
+#define APPCOMMAND_MEDIA_REWIND        50
+#endif
+
+#define IT_HK_PLAY_PAUSE 0x5101
+#define IT_HK_NEXT_TRACK 0x5102
+#define IT_HK_PREV_TRACK 0x5103
+#define IT_HK_STOP       0x5104
+
+#define IT_MEDIA_PLAY_PAUSE   1
+#define IT_MEDIA_PLAY         2
+#define IT_MEDIA_PAUSE        3
+#define IT_MEDIA_STOP         4
+#define IT_MEDIA_NEXT         5
+#define IT_MEDIA_PREV         6
+#define IT_MEDIA_FAST_FORWARD 7
+#define IT_MEDIA_REWIND       8
+
 static HWND g_hwnd = NULL;
 static WNDPROC g_orig_proc = NULL;
 static volatile LONG g_is_ambient = 0;
@@ -30,6 +69,11 @@ static volatile LONG g_applied = 0;
 static volatile LONG g_nav_back_pending = 0;
 static volatile LONG g_nav_fwd_pending = 0;
 static ULONGLONG g_last_nav_tick = 0;
+static volatile LONG g_media_cmd_pending = 0;
+static volatile LONG g_media_hotkeys_enabled = 1;
+static volatile LONG g_media_hotkeys_registered = 0;
+static ULONGLONG g_last_media_tick = 0;
+static LONG g_last_media_cmd = 0;
 static volatile LONG g_rclick_pending = 0;
 static volatile LONG g_rclick_x_x10 = 0;
 static volatile LONG g_rclick_y_x10 = 0;
@@ -37,6 +81,11 @@ static volatile LONG g_mouse_x_x10 = -10000;
 static volatile LONG g_mouse_y_x10 = -10000;
 static volatile LONG g_lbutton_down = 0;
 static volatile LONG g_pointer_cursor = 0;
+static volatile LONG g_lyrics_scroll_capture = 0;
+static volatile LONG g_lyrics_wheel_delta = 0;
+static volatile LONG g_track_gen = 1;
+static volatile LONG g_exiting = 0;
+static HANDLE g_hidden_child_proc = NULL;
 
 // Middle-mouse auto-scroll state (click middle-mouse to toggle smooth fast scroll, or hold-drag!)
 #define IT_AUTOSCROLL_TIMER_ID 0x4555
@@ -55,6 +104,39 @@ static void stop_autoscroll(HWND hwnd) {
         KillTimer(hwnd, IT_AUTOSCROLL_TIMER_ID);
         SetCursor(LoadCursorW(NULL, IDC_ARROW));
     }
+}
+
+static void enqueue_media_cmd(HWND hwnd, LONG cmd) {
+    ULONGLONG now = GetTickCount64();
+    if (cmd == g_last_media_cmd && (now - g_last_media_tick) < 85) {
+        return;
+    }
+    g_last_media_cmd = cmd;
+    g_last_media_tick = now;
+    InterlockedExchange(&g_media_cmd_pending, cmd);
+    if (hwnd && IsWindow(hwnd)) {
+        InvalidateRect(hwnd, NULL, FALSE);
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+    }
+}
+
+static void register_global_media_hotkeys(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    if (InterlockedCompareExchange(&g_media_hotkeys_registered, 0, 0) != 0) return;
+    RegisterHotKey(hwnd, IT_HK_PLAY_PAUSE, MOD_NOREPEAT, VK_MEDIA_PLAY_PAUSE);
+    RegisterHotKey(hwnd, IT_HK_NEXT_TRACK, MOD_NOREPEAT, VK_MEDIA_NEXT_TRACK);
+    RegisterHotKey(hwnd, IT_HK_PREV_TRACK, MOD_NOREPEAT, VK_MEDIA_PREV_TRACK);
+    RegisterHotKey(hwnd, IT_HK_STOP,       MOD_NOREPEAT, VK_MEDIA_STOP);
+    InterlockedExchange(&g_media_hotkeys_registered, 1);
+}
+
+static void unregister_global_media_hotkeys(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    if (InterlockedExchange(&g_media_hotkeys_registered, 0) == 0) return;
+    UnregisterHotKey(hwnd, IT_HK_PLAY_PAUSE);
+    UnregisterHotKey(hwnd, IT_HK_NEXT_TRACK);
+    UnregisterHotKey(hwnd, IT_HK_PREV_TRACK);
+    UnregisterHotKey(hwnd, IT_HK_STOP);
 }
 
 static float get_dpi_scale(HWND hwnd) {
@@ -185,16 +267,42 @@ static LRESULT CALLBACK frameless_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, L
             break;
         }
 
+        case WM_HOTKEY: {
+            if (wParam == IT_HK_PLAY_PAUSE) {
+                enqueue_media_cmd(hwnd, IT_MEDIA_PLAY_PAUSE);
+                return 0;
+            } else if (wParam == IT_HK_NEXT_TRACK) {
+                enqueue_media_cmd(hwnd, IT_MEDIA_NEXT);
+                return 0;
+            } else if (wParam == IT_HK_PREV_TRACK) {
+                enqueue_media_cmd(hwnd, IT_MEDIA_PREV);
+                return 0;
+            } else if (wParam == IT_HK_STOP) {
+                enqueue_media_cmd(hwnd, IT_MEDIA_STOP);
+                return 0;
+            }
+            break;
+        }
+
         case WM_APPCOMMAND: {
+            UINT cmd = GET_APPCOMMAND_LPARAM(lParam);
+            // Media keys & headset/remote commands (Play/Pause, Play, Pause, Stop, Next, Prev, Fast-Forward, Rewind!)
+            if (cmd == APPCOMMAND_MEDIA_PLAY_PAUSE) { enqueue_media_cmd(hwnd, IT_MEDIA_PLAY_PAUSE); return TRUE; }
+            if (cmd == APPCOMMAND_MEDIA_PLAY)       { enqueue_media_cmd(hwnd, IT_MEDIA_PLAY);       return TRUE; }
+            if (cmd == APPCOMMAND_MEDIA_PAUSE)      { enqueue_media_cmd(hwnd, IT_MEDIA_PAUSE);      return TRUE; }
+            if (cmd == APPCOMMAND_MEDIA_STOP)       { enqueue_media_cmd(hwnd, IT_MEDIA_STOP);       return TRUE; }
+            if (cmd == APPCOMMAND_MEDIA_NEXTTRACK)  { enqueue_media_cmd(hwnd, IT_MEDIA_NEXT);       return TRUE; }
+            if (cmd == APPCOMMAND_MEDIA_PREVIOUSTRACK) { enqueue_media_cmd(hwnd, IT_MEDIA_PREV);    return TRUE; }
+            if (cmd == APPCOMMAND_MEDIA_FAST_FORWARD)  { enqueue_media_cmd(hwnd, IT_MEDIA_FAST_FORWARD); return TRUE; }
+            if (cmd == APPCOMMAND_MEDIA_REWIND)        { enqueue_media_cmd(hwnd, IT_MEDIA_REWIND);       return TRUE; }
+
             // Only handle non-mouse browser back/forward keys (mouse XBUTTONs are handled above without double-firing)
             if (GET_DEVICE_LPARAM(lParam) == FAPPCOMMAND_MOUSE) {
-                UINT cmd = GET_APPCOMMAND_LPARAM(lParam);
                 if (cmd == APPCOMMAND_BROWSER_BACKWARD || cmd == APPCOMMAND_BROWSER_FORWARD) {
                     return TRUE;
                 }
                 break;
             }
-            UINT cmd = GET_APPCOMMAND_LPARAM(lParam);
             ULONGLONG now = GetTickCount64();
             if (cmd == APPCOMMAND_BROWSER_BACKWARD) {
                 if (now - g_last_nav_tick >= 120) {
@@ -298,9 +406,15 @@ static LRESULT CALLBACK frameless_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, L
         }
 
         case WM_MOUSEWHEEL: {
+            short raw_delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            if (InterlockedCompareExchange(&g_lyrics_scroll_capture, 0, 0) != 0) {
+                InterlockedExchangeAdd(&g_lyrics_wheel_delta, (LONG)raw_delta);
+                InvalidateRect(hwnd, NULL, FALSE);
+                PostMessageW(hwnd, WM_NULL, 0, 0);
+                return 0;
+            }
             if (!g_in_synthetic_wheel && g_orig_proc) {
                 // Boost sluggish default wheel scroll by 2.6x so browsing playlists & Home feels effortless!
-                short raw_delta = GET_WHEEL_DELTA_WPARAM(wParam);
                 int boosted = (int)((float)raw_delta * 2.6f);
                 if (boosted > 12000) boosted = 12000;
                 if (boosted < -12000) boosted = -12000;
@@ -331,6 +445,23 @@ static LRESULT CALLBACK frameless_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, L
                 stop_autoscroll(hwnd);
                 return 0;
             }
+            // Fallback for hardware media keys when focused (in case another app claimed RegisterHotKey)
+            if (wParam == VK_MEDIA_PLAY_PAUSE) { enqueue_media_cmd(hwnd, IT_MEDIA_PLAY_PAUSE); return 0; }
+            if (wParam == VK_MEDIA_NEXT_TRACK) { enqueue_media_cmd(hwnd, IT_MEDIA_NEXT);       return 0; }
+            if (wParam == VK_MEDIA_PREV_TRACK) { enqueue_media_cmd(hwnd, IT_MEDIA_PREV);       return 0; }
+            if (wParam == VK_MEDIA_STOP)       { enqueue_media_cmd(hwnd, IT_MEDIA_STOP);       return 0; }
+            break;
+        }
+
+        case WM_CLOSE: {
+            InterlockedExchange(&g_exiting, 1);
+            unregister_global_media_hotkeys(hwnd);
+            ShowWindow(hwnd, SW_HIDE);
+            break;
+        }
+
+        case WM_DESTROY: {
+            unregister_global_media_hotkeys(hwnd);
             break;
         }
 
@@ -436,6 +567,10 @@ int32_t it_win_apply_frameless(void) {
         SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
     );
 
+    if (InterlockedCompareExchange(&g_media_hotkeys_enabled, 0, 0) != 0) {
+        register_global_media_hotkeys(found);
+    }
+
     InterlockedExchange(&g_applied, 1);
     return 1;
 }
@@ -464,9 +599,44 @@ int32_t it_win_is_maximized(void) {
 }
 
 void it_win_close(void) {
+    InterlockedExchange(&g_exiting, 1);
     if (g_hwnd && IsWindow(g_hwnd)) {
+        unregister_global_media_hotkeys(g_hwnd);
+        ShowWindow(g_hwnd, SW_HIDE);
         PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
     }
+}
+
+void it_win_hide_for_exit(void) {
+    InterlockedExchange(&g_exiting, 1);
+    if (g_hwnd && IsWindow(g_hwnd)) {
+        unregister_global_media_hotkeys(g_hwnd);
+        ShowWindow(g_hwnd, SW_HIDE);
+    }
+    HANDLE cp = (HANDLE)InterlockedExchangePointer((PVOID *)&g_hidden_child_proc, NULL);
+    if (cp) {
+        TerminateProcess(cp, 0);
+    }
+}
+
+void it_win_exit_now(int32_t code) {
+    ExitProcess((UINT)code);
+}
+
+void it_win_set_media_hotkeys(int32_t enabled) {
+    LONG next = enabled ? 1 : 0;
+    InterlockedExchange(&g_media_hotkeys_enabled, next);
+    if (g_hwnd && IsWindow(g_hwnd)) {
+        if (next) {
+            register_global_media_hotkeys(g_hwnd);
+        } else {
+            unregister_global_media_hotkeys(g_hwnd);
+        }
+    }
+}
+
+int32_t it_win_poll_media_cmd(void) {
+    return (int32_t)InterlockedExchange(&g_media_cmd_pending, 0);
 }
 
 int32_t it_win_poll_nav(void) {
@@ -560,11 +730,14 @@ int32_t it_win_run_hidden(const char *cmd_ptr, size_t cmd_len, int32_t timeout_m
     PROCESS_INFORMATION pi;
     ZeroMemory(&pi, sizeof(pi));
 
+    if (InterlockedCompareExchange(&g_exiting, 0, 0) != 0) return -4;
     if (!CreateProcessW(NULL, wcmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
         return -3;
     }
+    InterlockedExchangePointer((PVOID *)&g_hidden_child_proc, pi.hProcess);
     DWORD wait_ms = timeout_ms > 0 ? (DWORD)timeout_ms : 20000;
     DWORD wr = WaitForSingleObject(pi.hProcess, wait_ms);
+    InterlockedExchangePointer((PVOID *)&g_hidden_child_proc, NULL);
     DWORD exit_code = 1;
     if (wr == WAIT_OBJECT_0) {
         GetExitCodeProcess(pi.hProcess, &exit_code);
@@ -575,4 +748,23 @@ int32_t it_win_run_hidden(const char *cmd_ptr, size_t cmd_len, int32_t timeout_m
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return (int32_t)exit_code;
+}
+
+void it_win_set_lyrics_scroll_capture(int32_t active) {
+    InterlockedExchange(&g_lyrics_scroll_capture, active ? 1 : 0);
+    if (!active) {
+        InterlockedExchange(&g_lyrics_wheel_delta, 0);
+    }
+}
+
+int32_t it_win_take_lyrics_wheel(void) {
+    return (int32_t)InterlockedExchange(&g_lyrics_wheel_delta, 0);
+}
+
+int32_t it_win_bump_track_gen(void) {
+    return (int32_t)InterlockedIncrement(&g_track_gen);
+}
+
+int32_t it_win_track_gen(void) {
+    return (int32_t)InterlockedCompareExchange(&g_track_gen, 0, 0);
 }

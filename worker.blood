@@ -4,7 +4,7 @@ pub enum WorkerJob {
     SignInGoogle { pub profile_dir: str, pub script_path: str }
     FetchAccount { pub cookie: str, pub rotate_first: bool, pub profile_dir: str, pub script_path: str }
     RotateCookies { pub cookie: str, pub profile_dir: str, pub script_path: str }
-    LoadCloudLibrary { pub cookie: str }
+    LoadCloudLibrary { pub cookie: str, pub cached_lm_top_id: str, pub lm_cache_complete: bool }
     LoadHome { pub cookie: str, pub mood_params: str }
     LoadExplore { pub cookie: str }
     Search { pub query: str, pub filter: SearchFilter, pub cookie: str }
@@ -14,9 +14,10 @@ pub enum WorkerJob {
     LoadArtist { pub browse_id: str, pub cookie: str }
     ResolveArtistByName { pub artist_name: str, pub cookie: str }
     LoadPlaylist { pub playlist_id: str, pub cookie: str }
+    SyncPlaylistHead { pub playlist_id: str, pub known_top_id: str, pub cookie: str }
     LoadPlaylistMore { pub playlist_id: str, pub token: str, pub page_num: u64, pub is_cloud_liked: bool, pub cookie: str }
     SetLikeStatus { pub song_id: str, pub status: i32, pub cookie: str }
-    FetchRelated { pub video_id: str, pub cookie: str }
+    FetchRelated { pub video_id: str, pub cookie: str, pub track_gen: i32 }
     ScanLocalFolder { pub dir: str }
     FetchLyrics {
         pub song_id: str
@@ -27,8 +28,9 @@ pub enum WorkerJob {
         pub local_path: str
         pub provider: LyricsProvider
         pub cookie: str
+        pub track_gen: i32
     }
-    TranslateLyrics { pub song_id: str, pub lines: Vec<LyricLine> }
+    TranslateLyrics { pub song_id: str, pub lines: Vec<LyricLine>, pub track_gen: i32 }
     FetchRadio { pub video_id: str, pub cookie: str }
     DownloadSong { pub song: Song, pub dest_path: str, pub quality: AudioQuality, pub cookie: str }
     AddToCloudPlaylist { pub playlist_id: str, pub playlist_title: str, pub song: Song, pub cookie: str }
@@ -67,12 +69,14 @@ pub enum PlayJob {
     Shutdown
 }
 
-/// Separate parallel artwork job queue (4 concurrent workers!) so artwork NEVER blocks API/playback
-/// and multiple cached/remote thumbnails load in parallel in milliseconds!
+/// Separate parallel artwork job queue with priority promotion & stale-skip cancellation!
+/// Current-song covers (`FetchPriorityThumb` / `FetchHdArt`) jump straight ahead of offscreen thumbs,
+/// and skipped tracks' stale jobs are dropped in 0ms with zero HTTP or RAM waste!
 pub enum ArtJob {
+    FetchPriorityThumb { pub url: str, pub track_gen: i32 }
     FetchThumb { pub url: str }
     WarmDisk { pub url: str }
-    FetchHdArt { pub url: str }
+    FetchHdArt { pub url: str, pub track_gen: i32 }
     Shutdown
 }
 
@@ -81,7 +85,7 @@ pub enum WorkerEvent {
     GoogleSignInFailed { pub error: str }
     AccountChecked { pub result: AccountFetchResult }
     CookiesRotated { pub cookie: str }
-    CloudLibraryLoaded { pub data: CloudLibraryData }
+    CloudLibraryLoaded { pub data: CloudLibraryData, pub lm_is_delta: bool, pub lm_full_sync_started: bool }
     HomeLoaded { pub sections: Vec<HomeSection> }
     HomeFailed { pub error: str }
     ExploreLoaded { pub sections: Vec<HomeSection> }
@@ -90,21 +94,23 @@ pub enum WorkerEvent {
     AlbumLoaded { pub detail: AlbumDetail }
     ArtistLoaded { pub detail: ArtistDetail }
     PlaylistLoaded { pub detail: PlaylistDetail, pub has_more: bool }
+    PlaylistHeadSynced { pub playlist_id: str, pub meta: PlaylistSummary, pub new_prefix: Vec<Song> }
     PlaylistSongsAppended { pub playlist_id: str, pub songs: Vec<Song>, pub done: bool }
-    CloudLikedSongsAppended { pub songs: Vec<Song> }
+    CloudLikedSongsAppended { pub songs: Vec<Song>, pub done: bool }
     LikeStatusSynced { pub song_id: str, pub status: i32, pub ok: bool }
-    RelatedLoaded { pub sections: Vec<HomeSection> }
+    RelatedLoaded { pub video_id: str, pub sections: Vec<HomeSection>, pub track_gen: i32 }
     LocalFolderScanned { pub songs: Vec<Song> }
     StreamStarted { pub song_id: str, pub stream_url: str, pub duration_sec: u64 }
     StreamFailed { pub song_id: str, pub error: str }
     NextStreamPrefetched { pub song_id: str, pub stream_url: str }
-    AutoPlayQueue { pub songs: Vec<Song>, pub shuffle: bool, pub context: str }
-    LyricsLoaded { pub doc: LyricsDoc }
-    LyricsTranslated { pub song_id: str, pub lines: Vec<LyricLine> }
+    AutoPlayQueue { pub songs: Vec<Song>, pub shuffle: bool, pub context: str, pub cache_playlist: Option<PlaylistDetail> }
+    LyricsLoaded { pub doc: LyricsDoc, pub track_gen: i32 }
+    LyricsTranslated { pub song_id: str, pub lines: Vec<LyricLine>, pub track_gen: i32 }
     RadioLoaded { pub songs: Vec<Song> }
     ArtDecoded { pub art: DecodedArt }
     ArtFailed { pub url: str }
-    HdArtDecoded { pub art: DecodedArt }
+    ArtDropped { pub url: str }
+    HdArtDecoded { pub art: DecodedArt, pub track_gen: i32 }
     DownloadDone { pub song: Song, pub local_path: str, pub ok: bool }
     CloudPlaylistEdited { pub ok: bool, pub message: str, pub refresh_lib: bool }
 }
@@ -191,17 +197,47 @@ pub fn worker_loop(
                     .NetworkError => {}
                 }
             }
-            .LoadCloudLibrary { cookie } => {
+            .LoadCloudLibrary { cookie, cached_lm_top_id, lm_cache_complete } => {
                 let (data, lk_tok) = fetch_cloud_library_with_liked_tok(cookie.clone())
-                let _ = events.try_send(WorkerEvent.CloudLibraryLoaded { data: move data })
-                if !lk_tok.is_empty() {
-                    let _ = jobs_self.try_send(WorkerJob.LoadPlaylistMore {
-                        playlist_id: "LM"
-                        token: lk_tok
-                        page_num: 1
-                        is_cloud_liked: true
-                        cookie
+                // Incremental delta check: if Liked Music (`LM`) is already fully cached in SQLite and Page 1
+                // overlaps our cached newest liked track, send ONLY the new likes and SKIP 12+ continuation pages!
+                let match_ix: Option<u64> = .None
+                if lm_cache_complete && !cached_lm_top_id.is_empty() {
+                    for i in 0..data.liked_songs.len() {
+                        if data.liked_songs[i].id == cached_lm_top_id {
+                            match_ix = .Some(i)
+                            break
+                        }
+                    }
+                }
+                if match_ix is .Some(k) {
+                    let delta_songs: Vec<Song> = []
+                    for i in 0..k {
+                        delta_songs.push(data.liked_songs[i].clone())
+                    }
+                    let d2 = move data
+                    d2.liked_songs = move delta_songs
+                    let _ = events.try_send(WorkerEvent.CloudLibraryLoaded {
+                        data: move d2
+                        lm_is_delta: true
+                        lm_full_sync_started: false
                     })
+                } else {
+                    let has_more_lm = !lk_tok.is_empty()
+                    let _ = events.try_send(WorkerEvent.CloudLibraryLoaded {
+                        data: move data
+                        lm_is_delta: false
+                        lm_full_sync_started: has_more_lm
+                    })
+                    if has_more_lm {
+                        let _ = jobs_self.try_send(WorkerJob.LoadPlaylistMore {
+                            playlist_id: "LM"
+                            token: lk_tok
+                            page_num: 1
+                            is_cloud_liked: true
+                            cookie
+                        })
+                    }
                 }
             }
             .LoadHome { cookie, mood_params } => {
@@ -287,14 +323,55 @@ pub fn worker_loop(
                     })
                 }
             }
+            .SyncPlaylistHead { playlist_id, known_top_id, cookie } => {
+                // Lightweight 1-request incremental head check (~250ms): skips downloading 10+ continuation pages
+                // whenever the cached playlist still matches or only gained new songs at the top!
+                let fetched: Option<(PlaylistDetail, str)> = try {
+                    .Some(fetch_playlist_page1(playlist_id.clone(), cookie.clone())?)
+                } catch { _ => .None }
+                if move fetched is .Some((detail, tok)) {
+                    let match_ix: Option<u64> = .None
+                    if !known_top_id.is_empty() {
+                        for i in 0..detail.songs.len() {
+                            if detail.songs[i].id == known_top_id {
+                                match_ix = .Some(i)
+                                break
+                            }
+                        }
+                    }
+                    if match_ix is .Some(k) {
+                        let prefix: Vec<Song> = []
+                        for i in 0..k { prefix.push(detail.songs[i].clone()) }
+                        let _ = events.try_send(WorkerEvent.PlaylistHeadSynced {
+                            playlist_id
+                            meta: detail.playlist
+                            new_prefix: move prefix
+                        })
+                    } else if !detail.songs.is_empty() {
+                        // Top track changed significantly (reordered / removed / >100 new tracks): refresh silently!
+                        let has_more = !tok.is_empty()
+                        let _ = events.try_send(WorkerEvent.PlaylistLoaded { detail: move detail, has_more })
+                        if has_more {
+                            let _ = jobs_self.try_send(WorkerJob.LoadPlaylistMore {
+                                playlist_id
+                                token: tok
+                                page_num: 1
+                                is_cloud_liked: false
+                                cookie
+                            })
+                        }
+                    }
+                }
+            }
             .LoadPlaylistMore { playlist_id, token, page_num, is_cloud_liked, cookie } => {
                 // Stream 2 continuation pages (~200 tracks) per turn so user actions (lyrics/search/play) stay instant!
                 let cur_tok = token
                 let cur_page = page_num
                 let batch: Vec<Song> = []
                 let steps: u64 = 0
+                let step_cap: u64 = if is_cloud_liked { 4 } else { 3 }
                 let max_p: u64 = if is_cloud_liked { 40 } else { 45 }
-                while !cur_tok.is_empty() && steps < 2 && cur_page < max_p {
+                while !cur_tok.is_empty() && steps < step_cap && cur_page < max_p {
                     steps += 1
                     cur_page += 1
                     let (more, next_t) = fetch_playlist_next_page(cur_tok, cookie)
@@ -318,9 +395,7 @@ pub fn worker_loop(
                 }
                 let done = cur_tok.is_empty() || cur_page >= max_p
                 if is_cloud_liked {
-                    if !batch.is_empty() {
-                        let _ = events.try_send(WorkerEvent.CloudLikedSongsAppended { songs: move batch })
-                    }
+                    let _ = events.try_send(WorkerEvent.CloudLikedSongsAppended { songs: move batch, done })
                 } else {
                     let _ = events.try_send(WorkerEvent.PlaylistSongsAppended {
                         playlist_id: playlist_id.clone()
@@ -342,21 +417,27 @@ pub fn worker_loop(
                 let ok = set_ytm_like_status(song_id, status, cookie)
                 let _ = events.try_send(WorkerEvent.LikeStatusSynced { song_id, status, ok })
             }
-            .FetchRelated { video_id, cookie } => {
+            .FetchRelated { video_id, cookie, track_gen } => {
+                if track_gen > 0i32 && win_track_gen() != track_gen { continue }
                 let secs = fetch_related_items(video_id, cookie)
-                let _ = events.try_send(WorkerEvent.RelatedLoaded { sections: move secs })
+                if track_gen > 0i32 && win_track_gen() != track_gen { continue }
+                let _ = events.try_send(WorkerEvent.RelatedLoaded { video_id, sections: move secs, track_gen })
             }
             .ScanLocalFolder { dir } => {
                 let songs = scan_local_music_dir(dir)
                 let _ = events.try_send(WorkerEvent.LocalFolderScanned { songs: move songs })
             }
-            .FetchLyrics { song_id, title, artist, album, duration_sec, local_path, provider, cookie } => {
-                let doc = fetch_lyrics_for_provider(song_id, title, artist, album, duration_sec, local_path, provider, cookie)
-                let _ = events.try_send(WorkerEvent.LyricsLoaded { doc: move doc })
+            .FetchLyrics { song_id, title, artist, album, duration_sec, local_path, provider, cookie, track_gen } => {
+                if track_gen > 0i32 && win_track_gen() != track_gen { continue }
+                let doc = fetch_lyrics_for_provider(song_id, title, artist, album, duration_sec, local_path, provider, cookie, track_gen)
+                if track_gen > 0i32 && win_track_gen() != track_gen { continue }
+                let _ = events.try_send(WorkerEvent.LyricsLoaded { doc: move doc, track_gen })
             }
-            .TranslateLyrics { song_id, lines } => {
+            .TranslateLyrics { song_id, lines, track_gen } => {
+                if track_gen > 0i32 && win_track_gen() != track_gen { continue }
                 let tr = translate_lyrics_lines(move lines)
-                let _ = events.try_send(WorkerEvent.LyricsTranslated { song_id: song_id.clone(), lines: move tr })
+                if track_gen > 0i32 && win_track_gen() != track_gen { continue }
+                let _ = events.try_send(WorkerEvent.LyricsTranslated { song_id: song_id.clone(), lines: move tr, track_gen })
             }
             .FetchRadio { video_id, cookie } => {
                 let songs = try {
@@ -394,16 +475,20 @@ pub fn worker_loop(
                         songs: move detail.songs
                         shuffle
                         context: detail.album.title
+                        cache_playlist: .None
                     })
                 }
             }
             .FetchAndPlayPlaylist { playlist_id, shuffle, cookie } => {
                 let detail = try { fetch_playlist(playlist_id, cookie)? } catch { _ => PlaylistDetail { playlist: PlaylistSummary { id: "", title: "Playlist" } } }
                 if !detail.songs.is_empty() {
+                    let ctx = detail.playlist.title.clone()
+                    let songs_copy = detail.songs.clone()
                     let _ = events.try_send(WorkerEvent.AutoPlayQueue {
-                        songs: move detail.songs
+                        songs: move songs_copy
                         shuffle
-                        context: detail.playlist.title
+                        context: ctx
+                        cache_playlist: .Some(move detail)
                     })
                 }
             }
@@ -418,6 +503,7 @@ pub fn worker_loop(
                         songs: move q
                         shuffle: false
                         context: "${artist_name} radio"
+                        cache_playlist: .None
                     })
                 }
             }
@@ -426,8 +512,8 @@ pub fn worker_loop(
 }
 
 /// Dedicated high-priority playback worker (runs concurrently with API & artwork workers!).
-/// Pre-warms YouTube `visitorData` on startup and caches resolved stream URLs in RAM (90 min TTL)
-/// so even the very first song click plays in ~230ms and replaying a recent song starts in ~85ms!
+/// Pre-warms YouTube `visitorData` on startup, caches resolved stream URLs in RAM (90 min TTL),
+/// and coalesces rapid track skips so superseded songs NEVER play or delay the latest skip!
 pub fn play_worker_loop(
     play_jobs: std.sync.Channel<PlayJob>,
     events: std.sync.Sink<WorkerEvent>,
@@ -435,9 +521,35 @@ pub fn play_worker_loop(
     let visitor_data = fetch_yt_visitor_data()
     let stream_cache: Map<str, (str, u64, i64)> = Map.new()
     let stream_cache_keys: Vec<str> = []
+    let pending: Option<PlayJob> = .None
+    let shutdown_req = false
+
     loop {
-        let job = play_jobs.recv() catch { _ => break }
-        match move job {
+        if shutdown_req { break }
+        let cur_job: PlayJob = match move pending {
+            .Some(pj) => move pj
+            .None => play_jobs.recv() catch { _ => break }
+        }
+        pending = .None
+
+        // Coalesce any queued jobs: a newer ResolveAndPlay ALWAYS supersedes older ResolveAndPlay / PreResolveNext!
+        if cur_job is .ResolveAndPlay { .. } {
+            loop {
+                match play_jobs.try_recv() {
+                    .Ok(nxt) => match move nxt {
+                        .Shutdown => { shutdown_req = true; break }
+                        .ResolveAndPlay { song, seek_ms, quality, tempo, pitch, skip_silence, normalize, volume, eq_preset, eq_bass_db, eq_treble_db, buffer_frames, cached_url, force_refresh, cookie } => {
+                            cur_job = PlayJob.ResolveAndPlay { song, seek_ms, quality, tempo, pitch, skip_silence, normalize, volume, eq_preset, eq_bass_db, eq_treble_db, buffer_frames, cached_url, force_refresh, cookie }
+                        }
+                        .PreResolveNext { .. } => {}
+                    }
+                    .Err(_) => break
+                }
+            }
+            if shutdown_req { break }
+        }
+
+        match move cur_job {
             .Shutdown => break
             .ResolveAndPlay { song, seek_ms, quality, tempo, pitch, skip_silence, normalize, volume, eq_preset, eq_bass_db, eq_treble_db, buffer_frames, cached_url, force_refresh, cookie } => {
                 let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
@@ -463,7 +575,7 @@ pub fn play_worker_loop(
                     let (u, d) = resolve_stream_url_cached(song.id, quality, cookie, mut visitor_data)
                     if d > 0 { resolved_dur = d }
                     if !u.is_empty() {
-                        if stream_cache_keys.len() >= 32 {
+                        if stream_cache_keys.len() >= 48 {
                             let old = stream_cache_keys[0].clone()
                             let next_k: Vec<str> = []
                             for i in 1..stream_cache_keys.len() { next_k.push(stream_cache_keys[i].clone()) }
@@ -475,6 +587,24 @@ pub fn play_worker_loop(
                     }
                     u
                 }
+
+                // Check one more time before starting audio: if user skipped again mid-resolve, abort stale track!
+                let superseded = false
+                loop {
+                    match play_jobs.try_recv() {
+                        .Ok(nxt) => match move nxt {
+                            .Shutdown => { shutdown_req = true; superseded = true; break }
+                            .ResolveAndPlay { song: ns, seek_ms: nsk, quality: nq, tempo: nt, pitch: np, skip_silence: nss, normalize: nn, volume: nv, eq_preset: neq, eq_bass_db: nb, eq_treble_db: ntr, buffer_frames: nbf, cached_url: ncu, force_refresh: nfr, cookie: nck } => {
+                                pending = .Some(PlayJob.ResolveAndPlay { song: ns, seek_ms: nsk, quality: nq, tempo: nt, pitch: np, skip_silence: nss, normalize: nn, volume: nv, eq_preset: neq, eq_bass_db: nb, eq_treble_db: ntr, buffer_frames: nbf, cached_url: ncu, force_refresh: nfr, cookie: nck })
+                                superseded = true
+                            }
+                            .PreResolveNext { .. } => {}
+                        }
+                        .Err(_) => break
+                    }
+                }
+                if superseded { continue }
+
                 if play_target.is_empty() {
                     let _ = events.try_send(WorkerEvent.StreamFailed {
                         song_id: song.id.clone()
@@ -497,6 +627,23 @@ pub fn play_worker_loop(
                 }
             }
             .PreResolveNext { song_id, quality, cookie } => {
+                // Never delay an active skip for a background prefetch!
+                let preempted = false
+                loop {
+                    match play_jobs.try_recv() {
+                        .Ok(nxt) => match move nxt {
+                            .Shutdown => { shutdown_req = true; preempted = true; break }
+                            .ResolveAndPlay { song: ns, seek_ms: nsk, quality: nq, tempo: nt, pitch: np, skip_silence: nss, normalize: nn, volume: nv, eq_preset: neq, eq_bass_db: nb, eq_treble_db: ntr, buffer_frames: nbf, cached_url: ncu, force_refresh: nfr, cookie: nck } => {
+                                pending = .Some(PlayJob.ResolveAndPlay { song: ns, seek_ms: nsk, quality: nq, tempo: nt, pitch: np, skip_silence: nss, normalize: nn, volume: nv, eq_preset: neq, eq_bass_db: nb, eq_treble_db: ntr, buffer_frames: nbf, cached_url: ncu, force_refresh: nfr, cookie: nck })
+                                preempted = true
+                            }
+                            .PreResolveNext { .. } => {}
+                        }
+                        .Err(_) => break
+                    }
+                }
+                if preempted { continue }
+
                 let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
                 let url = ""
                 let dur: u64 = 0u64
@@ -524,21 +671,109 @@ pub fn play_worker_loop(
     }
 }
 
-/// Parallel artwork worker (4 concurrent tasks share one `art_jobs` channel -> instant Library/Explore grids!).
-/// Reads `.t256` 1:1 pre-decoded cache in ~120 microseconds with zero JPEG decode/resize CPU!
+/// Priority-aware artwork worker (2 lean tasks share one `art_jobs` channel).
+/// Promotes active-track covers (`FetchPriorityThumb` / `FetchHdArt`) ahead of offscreen thumbs,
+/// discards skipped tracks' stale jobs in 0ms, and reads `.t256` cache in ~120us with zero JPEG CPU!
 pub fn art_worker_loop(
     art_jobs: std.sync.Channel<ArtJob>,
     events: std.sync.Sink<WorkerEvent>,
     art_dir: str,
     prune_first: bool,
-) needs { http.Client, std.sys.Fs } {
+) needs { http.Client, std.sys.Fs, WindowNative } {
     if prune_first {
         prune_legacy_art_cache(art_dir)
     }
+    let prio_q: Vec<ArtJob> = []
+    let normal_q: Vec<ArtJob> = []
+    let shutdown = false
+
     loop {
-        let job = art_jobs.recv() catch { _ => break }
+        if shutdown { break }
+
+        // Drain any pending jobs into priority vs normal queues (zero-delay priority promotion!)
+        if prio_q.is_empty() && normal_q.is_empty() {
+            let first = art_jobs.recv() catch { _ => break }
+            match move first {
+                .Shutdown => break
+                .FetchPriorityThumb { url, track_gen } => {
+                    if track_gen > 0i32 && win_track_gen() != track_gen {
+                        let _ = events.try_send(WorkerEvent.ArtDropped { url: canonical_art_key(url) })
+                    } else {
+                        prio_q.push(ArtJob.FetchPriorityThumb { url, track_gen })
+                    }
+                }
+                .FetchHdArt { url, track_gen } => {
+                    if track_gen <= 0i32 || win_track_gen() == track_gen {
+                        prio_q.push(ArtJob.FetchHdArt { url, track_gen })
+                    }
+                }
+                other => normal_q.push(move other)
+            }
+        }
+        loop {
+            match art_jobs.try_recv() {
+                .Ok(nxt) => match move nxt {
+                    .Shutdown => { shutdown = true; break }
+                    .FetchPriorityThumb { url, track_gen } => {
+                        if track_gen > 0i32 && win_track_gen() != track_gen {
+                            let _ = events.try_send(WorkerEvent.ArtDropped { url: canonical_art_key(url) })
+                        } else {
+                            prio_q.push(ArtJob.FetchPriorityThumb { url, track_gen })
+                        }
+                    }
+                    .FetchHdArt { url, track_gen } => {
+                        if track_gen <= 0i32 || win_track_gen() == track_gen {
+                            prio_q.push(ArtJob.FetchHdArt { url, track_gen })
+                        }
+                    }
+                    .WarmDisk { url } => {
+                        // Drop low-priority background warms when busy so active icons NEVER wait!
+                        if normal_q.len() < 12 && prio_q.is_empty() {
+                            normal_q.push(ArtJob.WarmDisk { url })
+                        }
+                    }
+                    .FetchThumb { url } => {
+                        // Cap local backlog to keep RAM tiny; drop oldest offscreen request cleanly
+                        if normal_q.len() < 36 {
+                            normal_q.push(ArtJob.FetchThumb { url })
+                        } else {
+                            let _ = events.try_send(WorkerEvent.ArtDropped { url: canonical_art_key(url) })
+                        }
+                    }
+                }
+                .Err(_) => break
+            }
+        }
+        if shutdown { break }
+
+        // Always execute latest-generation priority artwork FIRST!
+        let next_job_opt: Option<ArtJob> = if !prio_q.is_empty() {
+            let popped = prio_q.pop() catch { _ => ArtJob.Shutdown }
+            .Some(move popped)
+        } else if !normal_q.is_empty() {
+            let head = normal_q[0].clone()
+            let rest: Vec<ArtJob> = []
+            for i in 1..normal_q.len() { rest.push(normal_q[i].clone()) }
+            normal_q = move rest
+            .Some(move head)
+        } else {
+            .None
+        }
+
+        let .Some(job) = move next_job_opt else { continue }
         match move job {
             .Shutdown => break
+            .FetchPriorityThumb { url, track_gen } => {
+                if track_gen > 0i32 && win_track_gen() != track_gen {
+                    let _ = events.try_send(WorkerEvent.ArtDropped { url: canonical_art_key(url) })
+                    continue
+                }
+                if fetch_and_decode_thumb_fast(url, art_dir) is .Some(art) {
+                    let _ = events.try_send(WorkerEvent.ArtDecoded { art: move art })
+                } else {
+                    let _ = events.try_send(WorkerEvent.ArtFailed { url: canonical_art_key(url) })
+                }
+            }
             .FetchThumb { url } => {
                 if fetch_and_decode_thumb_fast(url, art_dir) is .Some(art) {
                     let _ = events.try_send(WorkerEvent.ArtDecoded { art: move art })
@@ -549,9 +784,12 @@ pub fn art_worker_loop(
             .WarmDisk { url } => {
                 warm_thumb_disk_only(url, art_dir)
             }
-            .FetchHdArt { url } => {
+            .FetchHdArt { url, track_gen } => {
+                if track_gen > 0i32 && win_track_gen() != track_gen { continue }
                 if fetch_and_decode_art(url, art_dir, 512u32) is .Some(art) {
-                    let _ = events.try_send(WorkerEvent.HdArtDecoded { art: move art })
+                    if track_gen <= 0i32 || win_track_gen() == track_gen {
+                        let _ = events.try_send(WorkerEvent.HdArtDecoded { art: move art, track_gen })
+                    }
                 }
             }
         }

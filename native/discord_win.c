@@ -166,6 +166,7 @@ static bool rpc_try_connect(const char *client_id) {
     rpc_close_pipe();
 
     for (int i = 0; i < 10; i++) {
+        if (InterlockedCompareExchange(&g_rpc.stop_req, 0, 0) != 0) return false;
         wchar_t path[64];
         swprintf(path, 64, L"\\\\.\\pipe\\discord-ipc-%d", i);
         HANDLE h = CreateFileW(
@@ -380,7 +381,7 @@ void it_discord_shutdown(void) {
     InterlockedExchange(&g_rpc.stop_req, 1);
     if (g_rpc.wake_event) SetEvent(g_rpc.wake_event);
     if (g_rpc.worker_thread) {
-        WaitForSingleObject(g_rpc.worker_thread, 1500);
+        WaitForSingleObject(g_rpc.worker_thread, 250);
         CloseHandle(g_rpc.worker_thread);
         g_rpc.worker_thread = NULL;
     }

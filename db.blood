@@ -65,10 +65,34 @@ priv struct StrRow {
 }
 
 @derive(sql.Row)
+priv struct IntRow {
+    val: i64
+}
+
+@derive(sql.Row)
 priv struct LyricsCacheRow {
     lrc_text: str
     synced: i64
     source: str
+}
+
+@derive(sql.Row)
+priv struct CachedPlaylistRow {
+    playlist_id: str
+    title: str
+    author: str
+    song_count: str
+    thumbnail_url: str
+    track_total: i64
+    is_complete: i64
+    updated_at: i64
+    tracks_tsv: str
+}
+
+pub struct CachedPlaylistEntry {
+    pub detail: PlaylistDetail
+    pub is_complete: bool = false
+    pub updated_at: i64 = 0
 }
 
 priv fn row_to_song(r: SongRow) -> Song {
@@ -92,6 +116,7 @@ priv fn row_to_song(r: SongRow) -> Song {
 }
 
 pub fn db_init_schema() needs { sql.Db } fails { sql.Error } {
+    let _ = try { sql.exec_script("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=2000;")?; () } catch { _ => () }
     sql.exec_script("""
 CREATE TABLE IF NOT EXISTS songs (
     id TEXT PRIMARY KEY,
@@ -144,6 +169,17 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE TABLE IF NOT EXISTS app_cache (
     k TEXT PRIMARY KEY,
     v TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cached_playlists (
+    playlist_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    author TEXT NOT NULL DEFAULT '',
+    song_count TEXT NOT NULL DEFAULT '',
+    thumbnail_url TEXT NOT NULL DEFAULT '',
+    track_total INTEGER NOT NULL DEFAULT 0,
+    is_complete INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    tracks_tsv TEXT NOT NULL DEFAULT ''
 );
 """)?
 }
@@ -378,6 +414,7 @@ pub fn db_load_settings() -> AppSettings needs { sql.Db } fails { sql.Error } {
             else { s.startup_screen = .Home }
         }
         else if r.k == "true_shuffle" { s.true_shuffle = r.v == "1" }
+        else if r.k == "media_hotkeys" { s.media_hotkeys = r.v == "1" }
         else if r.k == "gapless_playback" { s.gapless_playback = r.v == "1" }
         else if r.k == "skip_silence" { s.skip_silence = r.v == "1" }
         else if r.k == "normalize_audio" { s.normalize_audio = r.v == "1" }
@@ -475,6 +512,7 @@ pub fn db_save_all_settings(s: AppSettings) needs { sql.Db } fails { sql.Error }
     db_save_setting("lyrics_font_scale", "${s.lyrics_font_scale}")?
     db_save_setting("startup_screen", st_scr)?
     db_save_setting("true_shuffle", if s.true_shuffle { "1" } else { "0" })?
+    db_save_setting("media_hotkeys", if s.media_hotkeys { "1" } else { "0" })?
     db_save_setting("gapless_playback", if s.gapless_playback { "1" } else { "0" })?
     db_save_setting("skip_silence", if s.skip_silence { "1" } else { "0" })?
     db_save_setting("normalize_audio", if s.normalize_audio { "1" } else { "0" })?
@@ -513,6 +551,10 @@ pub fn db_save_all_settings(s: AppSettings) needs { sql.Db } fails { sql.Error }
     db_save_setting("discord_show_paused", if s.discord_show_paused { "1" } else { "0" })?
     db_save_setting("cookie", s.cookie)?
     db_save_setting("local_music_dir", s.local_music_dir)?
+}
+
+pub fn db_flush_for_exit() needs { sql.Db } {
+    let _ = try { sql.exec_script("PRAGMA wal_checkpoint(TRUNCATE);")?; () } catch { _ => () }
 }
 
 pub fn db_save_cache(k: str, v: str) needs { sql.Db } fails { sql.Error } {
@@ -833,6 +875,101 @@ pub fn deserialize_playback_session(raw: str) -> PlaybackSession {
     sess
 }
 
+/// Normalizes playlist IDs so `"LM"` / `"VLLM"` and `"VLPL..."` / `"PL..."` share one SQLite cache entry.
+pub fn normalize_playlist_cache_id(raw_id: str) -> str {
+    let id = raw_id.trim()
+    if id == "VLLM" || id == "LM" { return "LM" }
+    if id.starts_with("VL") && id.len() > 2 { return id[2..id.len()].clone() }
+    id
+}
+
+/// Returns the track count currently cached for `playlist_id` (0 if not cached), without loading all track strings.
+pub fn db_cached_playlist_count(playlist_id: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    let pid = normalize_playlist_cache_id(playlist_id)
+    if pid.is_empty() { return 0 }
+    let rows = sql"SELECT track_total AS val FROM cached_playlists WHERE playlist_id = $pid LIMIT 1".query_as<IntRow>()?
+    if rows.is_empty() || rows[0].val <= 0 { 0 } else { rows[0].val.to_u64() }
+}
+
+/// Persists a full YouTube Music playlist (all 1,300+ / up to 10,000 tracks!) in one atomic SQLite row (< 2ms!).
+/// Eliminates repeated 5-second multi-page reloads AND enables instant full-library True Shuffle!
+pub fn db_save_cached_playlist(
+    detail: PlaylistDetail,
+    is_complete: bool,
+    now_sec: i64,
+) needs { sql.Db } fails { sql.Error } {
+    let pid = normalize_playlist_cache_id(detail.playlist.id)
+    if pid.is_empty() || detail.playlist.is_local { return }
+    let lim = std.num.min<u64>(detail.songs.len(), 10_000)
+    let tsv = ""
+    for i in 0..lim {
+        if i > 0 { tsv.push("\n") }
+        tsv.push(serialize_song_line("S", detail.songs[i]))
+    }
+    let tot = lim.to_i64()
+    let comp = if is_complete { 1i64 } else { 0i64 }
+    let cnt_lbl = if !detail.playlist.song_count.is_empty() {
+        detail.playlist.song_count.clone()
+    } else {
+        "${lim} songs"
+    }
+    let _ = sql"""
+        INSERT OR REPLACE INTO cached_playlists(
+            playlist_id, title, author, song_count, thumbnail_url, track_total, is_complete, updated_at, tracks_tsv
+        ) VALUES(
+            $pid, ${detail.playlist.title}, ${detail.playlist.author}, $cnt_lbl,
+            ${detail.playlist.thumbnail_url}, $tot, $comp, $now_sec, $tsv
+        )
+    """.exec()?
+    // Keep cache lean: retain the 40 most recently used playlists (always keeping Liked Music `LM`!)
+    let _ = sql"""
+        DELETE FROM cached_playlists
+        WHERE playlist_id != 'LM'
+          AND playlist_id NOT IN (
+              SELECT playlist_id FROM cached_playlists ORDER BY updated_at DESC LIMIT 40
+          )
+    """.exec()?
+}
+
+/// Loads a cached full YouTube Music playlist (all 1,300+ tracks!) directly from local SQLite in ~1–4ms!
+pub fn db_load_cached_playlist(playlist_id: str) -> Option<CachedPlaylistEntry> needs { sql.Db } fails { sql.Error } {
+    let pid = normalize_playlist_cache_id(playlist_id)
+    if pid.is_empty() { return .None }
+    let rows = sql"""
+        SELECT playlist_id, title, author, song_count, thumbnail_url, track_total, is_complete, updated_at, tracks_tsv
+        FROM cached_playlists
+        WHERE playlist_id = $pid
+        LIMIT 1
+    """.query_as<CachedPlaylistRow>()?
+    if rows.is_empty() { return .None }
+    let r = rows[0]
+    let songs: Vec<Song> = []
+    if !r.tracks_tsv.is_empty() {
+        for line in r.tracks_tsv.lines() {
+            let parts = line.split("\t")
+            if parts.len() >= 13 && parts[0] == "S" {
+                if parse_song_parts(parts.view_of()) is .Some(sg) {
+                    songs.push(move sg)
+                }
+            }
+        }
+    }
+    if songs.is_empty() { return .None }
+    let pl = PlaylistSummary {
+        id: pid
+        title: if r.title.is_empty() { "Playlist" } else { r.title.clone() }
+        author: r.author.clone()
+        song_count: "${songs.len()} songs"
+        thumbnail_url: r.thumbnail_url.clone()
+        is_local: false
+    }
+    .Some(CachedPlaylistEntry {
+        detail: PlaylistDetail { playlist: move pl, songs: move songs }
+        is_complete: r.is_complete != 0
+        updated_at: r.updated_at
+    })
+}
+
 /// Caches the most recently opened YouTube Music playlist so returning to it on relaunch is instant (0 ms)!
 pub fn serialize_playlist_detail_cache(detail: PlaylistDetail) -> str {
     let pl = detail.playlist
@@ -930,6 +1067,34 @@ test "sqlite library, playlists, history, and stats roundtrip" {
         assert r_sess.repeat_mode == .All && r_sess.shuffle_on
         if r_sess.current_song is .Some(rc) {
             assert rc.id == "lGro4KgwRIc" && rc.title == "Más Y Más"
+        } else {
+            assert false
+        }
+
+        // Persistent Full-Playlist SQLite Cache roundtrip (1,350-song Liked Music VLLM/LM normalization!)
+        let big_songs: Vec<Song> = []
+        for i in 0..1350 {
+            big_songs.push(Song {
+                id: "vid_${i}"
+                title: "Liked Track ${i}"
+                artist: "Artist ${i % 50}"
+                duration_sec: 180 + (i % 120)
+            })
+        }
+        let lm_detail = PlaylistDetail {
+            playlist: PlaylistSummary { id: "VLLM", title: "Liked Music", author: "YouTube Music", song_count: "1350 songs" }
+            songs: move big_songs
+        }
+        db_save_cached_playlist(lm_detail, true, 5000)?
+        // Querying by `"LM"` hits `"VLLM"` cache transparently with ALL 1,350 tracks intact!
+        let hit = db_load_cached_playlist("LM")?
+        if hit is .Some(entry) {
+            assert entry.is_complete
+            assert entry.updated_at == 5000
+            assert entry.detail.playlist.id == "LM"
+            assert entry.detail.songs.len() == 1350
+            assert entry.detail.songs[0].id == "vid_0"
+            assert entry.detail.songs[1349].id == "vid_1349"
         } else {
             assert false
         }

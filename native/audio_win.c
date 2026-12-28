@@ -27,6 +27,7 @@
 
 typedef struct {
     CRITICAL_SECTION lock;
+    CRITICAL_SECTION op_lock;
     bool initialized;
     volatile LONG state;
     volatile LONG stop_req;
@@ -373,6 +374,7 @@ int32_t it_audio_init(void) {
     if (!g_audio.initialized) {
         ZeroMemory(&g_audio, sizeof(g_audio));
         InitializeCriticalSection(&g_audio.lock);
+        InitializeCriticalSection(&g_audio.op_lock);
         g_audio.volume_milli = 850;
         g_audio.state = IT_STATE_STOPPED;
         g_audio.initialized = true;
@@ -382,13 +384,19 @@ int32_t it_audio_init(void) {
 
 void it_audio_shutdown(void) {
     if (!g_audio.initialized) return;
+    EnterCriticalSection(&g_audio.op_lock);
     stop_internal();
+    LeaveCriticalSection(&g_audio.op_lock);
+    DeleteCriticalSection(&g_audio.op_lock);
     DeleteCriticalSection(&g_audio.lock);
     g_audio.initialized = false;
 }
 
 void it_audio_stop(void) {
+    if (!g_audio.initialized) return;
+    EnterCriticalSection(&g_audio.op_lock);
     stop_internal();
+    LeaveCriticalSection(&g_audio.op_lock);
 }
 
 int32_t it_audio_play(
@@ -408,6 +416,7 @@ int32_t it_audio_play(
     if (!g_audio.initialized) it_audio_init();
     if (!url_ptr || url_len == 0) return -1;
 
+    EnterCriticalSection(&g_audio.op_lock);
     stop_internal();
 
     // Clamp parameters safely
@@ -434,7 +443,10 @@ int32_t it_audio_play(
 
     // Convert UTF-8 URL/path to UTF-16
     int wlen = MultiByteToWideChar(CP_UTF8, 0, url_ptr, (int)url_len, NULL, 0);
-    if (wlen <= 0 || wlen > 4000) return -2;
+    if (wlen <= 0 || wlen > 4000) {
+        LeaveCriticalSection(&g_audio.op_lock);
+        return -2;
+    }
     wchar_t wurl[4096];
     MultiByteToWideChar(CP_UTF8, 0, url_ptr, (int)url_len, wurl, 4095);
     wurl[wlen] = 0;
@@ -576,8 +588,10 @@ int32_t it_audio_play(
 
     if (!g_audio.worker_thread) {
         InterlockedExchange(&g_audio.state, IT_STATE_ERROR);
+        LeaveCriticalSection(&g_audio.op_lock);
         return -3;
     }
+    LeaveCriticalSection(&g_audio.op_lock);
     return 0;
 }
 

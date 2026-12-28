@@ -907,6 +907,24 @@ pub fn ambient_now_playing_view(mut v: ui.View<Msg>, mut s: AppState, p: Materia
                                             ly_src_pill(mut v, "lp_lr", mut s, "LRCLIB", s.active_lyrics_provider == .LrcLib, p, .LrcLib)
                                             ly_src_pill(mut v, "lp_un", mut s, "Unison", s.active_lyrics_provider == .Unison, p, .Unison)
                                             ly_src_pill(mut v, "lp_yt", mut s, "YT Music", s.active_lyrics_provider == .YouTubeMusic, p, .YouTubeMusic)
+                                            if std.f32.abs(s.lyrics_scroll_offset) >= 0.45 {
+                                                v.space()
+                                                let live_st = v.style(ui.Style {
+                                                    bg: .Some(p.primary.with_alpha(0.22))
+                                                    hover_bg: .Some(p.primary.with_alpha(0.36))
+                                                    border_w: 1.0
+                                                    border: .Some(p.primary.with_alpha(0.45))
+                                                    color: .Some(p.text)
+                                                    font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+                                                    radius: 10.0
+                                                    corners: .Capsule
+                                                    pad: ui.Insets.xy(10.0, 3.0)
+                                                })
+                                                v.row("ly_live_w", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                                                    mark_pointer(mut v, mut s)
+                                                    v.button_styled("ly_live_b", "Back to live", live_st, Msg.LyricsRecenterNow)
+                                                }
+                                            }
                                         }
                                         draw_np_dynamic_lyrics(mut v, mut s, p)
                                     }
@@ -1131,28 +1149,29 @@ priv fn draw_np_dynamic_lyrics(mut v: ui.View<Msg>, mut s: AppState, p: Material
         return
     }
 
-    // ALWAYS vertically center the active lyric (2 past lines above + active dead-center + 9 upcoming lines below!)
+    // Full-song wheel-scrollable synced lyrics with automatic ~1.2s smooth re-center back onto the active lyric!
     let active_ix = active_lyric_index(s.lyrics, s.position_ms)
     let total = s.lyrics.lines.len()
+    let base_ix: i64 = match active_ix {
+        .Some(ai) => ai.to_i64()
+        .None => 0i64
+    }
+    let is_browsing = std.f32.abs(s.lyrics_scroll_offset) >= 0.45
+    let center_i = std.num.clamp<i64>(base_ix + std.f32.round(s.lyrics_scroll_offset).to_i64(), 0i64, std.num.max<i64>(total.to_i64() - 1i64, 0i64)).to_u64()
     let win_start: u64 = 0
     let win_end: u64 = total
     let top_pad: f32 = 12.0
-    if active_ix is .Some(ai) {
-        if ai == 0 {
-            win_start = 0
-            top_pad = 148.0
-        } else if ai == 1 {
-            win_start = 0
-            top_pad = 72.0
-        } else {
-            win_start = ai - 2
-            top_pad = 14.0
-        }
-        win_end = std.num.min<u64>(total, win_start + 12)
+    if center_i == 0 {
+        win_start = 0
+        top_pad = 148.0
+    } else if center_i == 1 {
+        win_start = 0
+        top_pad = 72.0
     } else {
-        top_pad = 110.0
-        win_end = std.num.min<u64>(total, 12)
+        win_start = center_i - 2
+        top_pad = 14.0
     }
+    win_end = std.num.min<u64>(total, win_start + 14)
 
     let hover_line_box = v.style(ui.Style {
         hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.06))
@@ -1174,9 +1193,12 @@ priv fn draw_np_dynamic_lyrics(mut v: ui.View<Msg>, mut s: AppState, p: Material
                 .Some(ai) => i < ai
                 .None => false
             }
-            // High-contrast Maple dimming: linear 0.06-0.11 renders as clean ~28-34% gray vs 100% pure white active!
+            // High-contrast Maple dimming when locked to live; boosted legibility while manually scrolling ahead/back!
             let line_alpha: f32 = if is_active {
                 1.0
+            } else if is_browsing {
+                let dist = if i >= center_i { i - center_i } else { center_i - i }
+                if dist == 0 { 0.48 } else if dist == 1 { 0.30 } else if dist <= 3 { 0.18 } else { 0.10 }
             } else if is_past {
                 let back = match active_ix { .Some(ai) => ai - i, .None => 1 }
                 if back >= 2 { 0.065 } else { 0.095 }
@@ -1589,7 +1611,7 @@ pub fn song_context_menu_overlay(mut v: ui.View<Msg>, mut s: AppState, p: Materi
                         }
                         popover_divider(mut v, "ad1")
                         popover_item(mut v, "a_pl", mut s, "Play album", "", false, 10u8, p, Msg.PlayAlbumById { browse_id: album.browse_id.clone(), shuffle: false })
-                        popover_item(mut v, "a_sh", mut s, "Shuffle play", "", false, 3u8, p, Msg.PlayAlbumById { browse_id: album.browse_id.clone(), shuffle: true })
+                        popover_item(mut v, "a_sh", mut s, if s.settings.true_shuffle { "True Shuffle" } else { "Shuffle play" }, "", false, 3u8, p, Msg.PlayAlbumById { browse_id: album.browse_id.clone(), shuffle: true })
                         popover_divider(mut v, "ad2")
                         popover_item(mut v, "a_op", mut s, "Open album", "", false, 4u8, p, Msg.OpenAlbum { browse_id: album.browse_id.clone() })
                         if !album.artist.is_empty() || !album.artist_id.is_empty() {
@@ -1626,7 +1648,7 @@ pub fn song_context_menu_overlay(mut v: ui.View<Msg>, mut s: AppState, p: Materi
                         }
                         popover_divider(mut v, "pd1")
                         popover_item(mut v, "p_pl", mut s, "Play playlist", "", false, 10u8, p, Msg.PlayPlaylistById { id: playlist.id.clone(), is_local: playlist.is_local, shuffle: false })
-                        popover_item(mut v, "p_sh", mut s, "Shuffle play", "", false, 3u8, p, Msg.PlayPlaylistById { id: playlist.id.clone(), is_local: playlist.is_local, shuffle: true })
+                        popover_item(mut v, "p_sh", mut s, if s.settings.true_shuffle { "True Shuffle" } else { "Shuffle play" }, "", false, 3u8, p, Msg.PlayPlaylistById { id: playlist.id.clone(), is_local: playlist.is_local, shuffle: true })
                         popover_divider(mut v, "pd2")
                         popover_item(mut v, "p_op", mut s, "Open playlist", "", false, 11u8, p, Msg.OpenPlaylist { id: playlist.id.clone(), is_local: playlist.is_local })
                         if playlist.is_local {
@@ -1847,6 +1869,19 @@ pub fn song_row(
     song: Song,
     track_num: Option<u64>,
 ) {
+    let play_msg = Msg.PlaySong { song: song.clone() }
+    song_row_with_play(mut v, key, mut s, p, song, track_num, move play_msg)
+}
+
+pub fn song_row_with_play(
+    mut v: ui.View<Msg>,
+    key: str,
+    mut s: AppState,
+    p: MaterialPalette,
+    song: Song,
+    track_num: Option<u64>,
+    move play_msg: Msg,
+) {
     let is_cur = match s.current_song {
         .Some(cs) => cs.id == song.id
         .None => false
@@ -1886,7 +1921,7 @@ pub fn song_row(
             s.pointer_hovered = true
         }
         v.row("pa", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
-            v.on_click(Msg.PlaySong { song: song.clone() })
+            v.on_click(move play_msg)
             match track_num {
                 .Some(n) => {
                     v.col("idx", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
@@ -1984,7 +2019,7 @@ pub fn playlist_table_row(
             s.hovered_context = .Some(ContextTarget.Track { song: song.clone() })
             s.pointer_hovered = true
         }
-        v.on_click(Msg.PlaySong { song: song.clone() })
+        v.on_click(Msg.PlayFromPlaylist { index: if track_num > 0 { track_num - 1 } else { 0 } })
 
         // Column 1: Track # / live EQ bars
         v.col("c_idx", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>

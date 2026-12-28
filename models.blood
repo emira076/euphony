@@ -315,6 +315,7 @@ pub struct AppSettings {
 
     // Playback & Quality
     pub true_shuffle: bool = true
+    pub media_hotkeys: bool = true
     pub gapless_playback: bool = true
     pub auto_radio: bool = true
     pub audio_quality: AudioQuality = .High
