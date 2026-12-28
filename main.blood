@@ -1,0 +1,1792 @@
+namespace innertune
+
+priv fn now_unix_sec() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000i64
+}
+
+priv fn now_unix_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn app_data_root() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("LOCALAPPDATA") ?? "."
+    std.path.join(base, "InnerTuneBlood")
+}
+
+priv fn default_music_dir() -> str needs { std.sys.Env } {
+    let prof = std.sys.Env.var("USERPROFILE") ?? ""
+    if prof.is_empty() { "" } else { std.path.join(prof, "Music") }
+}
+
+priv fn show_toast(mut s: AppState, text: str) {
+    s.toast_text = text.clone()
+    s.toast_ticks = 42
+}
+
+priv fn mood_to_params(mood: str) -> str {
+    if mood == "Relax" { "ggMPOg1uX1JOQWZFeDByc2Jm" }
+    else if mood == "Energize" { "ggMPOg1uX2lRZUZiMnNrQnJW" }
+    else if mood == "Feel good" { "ggMPOg1uXzZQbDB5eThLRTQ3" }
+    else if mood == "Party" { "ggMPOg1uX1J4eUx1RTh0cGNS" }
+    else if mood == "Romance" { "ggMPOg1uX09iN1J6dG80R2dQ" }
+    else if mood == "Workout" { "ggMPOg1uX09LWkhnTjRGRUJh" }
+    else if mood == "Sad" { "ggMPOg1uX1V6dG12S1Z3cWdG" }
+    else if mood == "Commute" { "ggMPOg1uX044Z2p5b1Z1TUhN" }
+    else if mood == "Sleep" { "ggMPOg1uX1MxaFQ3Z0V0bXZB" }
+    else if mood == "Focus" { "ggMPOg1uX0UzV1p2WUhLZE50" }
+    else if mood == "Podcasts" { "ggMPOg1uX25wS0lDZm00U2Z3" }
+    else { "" }
+}
+
+priv const MAX_ART_SLOTS: u64 = 84u64
+
+priv fn request_art_if_needed(
+    mut s: AppState,
+    url: str,
+    art_tx: std.sync.Sink<ArtJob>,
+) {
+    if url.is_empty() { return }
+    if s.art_textures.contains(url) || s.art_requested.contains(url) { return }
+    let _ = s.art_requested.insert(url.clone())
+    let _ = art_tx.try_send(ArtJob.FetchThumb { url: url.clone() })
+}
+
+priv fn prefetch_songs_art(
+    mut s: AppState,
+    songs: [Song],
+    limit: u64,
+    art_tx: std.sync.Sink<ArtJob>,
+) {
+    let n = std.num.min<u64>(songs.len(), limit)
+    for i in 0..n {
+        request_art_if_needed(mut s, songs[i].thumbnail_url, art_tx)
+    }
+}
+
+priv fn prefetch_sections_art(mut s: AppState, sections: [HomeSection], art_tx: std.sync.Sink<ArtJob>) {
+    // Only prefetch visible above-the-fold & near-fold items (keeps boot instant & RAM tiny!)
+    let max_sec = std.num.min<u64>(sections.len(), 4)
+    for si in 0..max_sec {
+        let items = sections[si].items
+        let cap: u64 = if si == 0 { 16 } else { 8 }
+        let n = std.num.min<u64>(items.len(), cap)
+        for ii in 0..n {
+            match items[ii] {
+                .Track { song } => request_art_if_needed(mut s, song.thumbnail_url, art_tx)
+                .Album { album } => request_art_if_needed(mut s, album.thumbnail_url, art_tx)
+                .Artist { artist } => request_art_if_needed(mut s, artist.thumbnail_url, art_tx)
+                .Playlist { playlist } => request_art_if_needed(mut s, playlist.thumbnail_url, art_tx)
+            }
+        }
+    }
+}
+
+/// On-demand artwork prefetch ONLY for the active Library tab (never loads 200+ offscreen covers at boot!).
+priv fn prefetch_library_tab_art(mut s: AppState, art_tx: std.sync.Sink<ArtJob>) {
+    match s.library_tab {
+        .Playlists => {
+            let n = std.num.min<u64>(s.cloud.playlists.len(), 28)
+            for i in 0..n { request_art_if_needed(mut s, s.cloud.playlists[i].thumbnail_url, art_tx) }
+        }
+        .Albums => {
+            let n = std.num.min<u64>(s.cloud.albums.len(), 28)
+            for i in 0..n { request_art_if_needed(mut s, s.cloud.albums[i].thumbnail_url, art_tx) }
+        }
+        .Artists => {
+            let n = std.num.min<u64>(s.cloud.artists.len(), 28)
+            for i in 0..n { request_art_if_needed(mut s, s.cloud.artists[i].thumbnail_url, art_tx) }
+        }
+        .Subscriptions => {
+            let n = std.num.min<u64>(s.cloud.subscriptions.len(), 28)
+            for i in 0..n { request_art_if_needed(mut s, s.cloud.subscriptions[i].thumbnail_url, art_tx) }
+        }
+        .Songs | .Uploads => {
+            prefetch_songs_art(mut s, s.cloud.liked_songs.view_of(), 20, art_tx)
+            prefetch_songs_art(mut s, s.library_songs.view_of(), 12, art_tx)
+        }
+    }
+}
+
+priv fn refresh_db_views(mut s: AppState) needs { sql.Db } {
+    s.library_songs = db_load_library_songs() catch { _ => [] }
+    s.playlists = db_load_playlists() catch { _ => [] }
+    s.history = db_load_history() catch { _ => [] }
+    s.stats = db_load_stats() catch { _ => ListeningStats {} }
+    s.search_history = db_load_search_history() catch { _ => [] }
+}
+
+priv fn sync_discord_presence(s: AppState) needs { std.sys.Clock, DiscordNative } {
+    discord_sync_now(s.settings, s.current_song, s.audio_state, s.position_ms, s.duration_ms, now_unix_sec())
+}
+
+priv fn start_playing_song(
+    mut s: AppState,
+    move song: Song,
+    seek_ms: i64,
+    jobs: std.sync.Sink<WorkerJob>,
+    art_tx: std.sync.Sink<ArtJob>,
+) needs { sql.Db, std.sys.Clock, DiscordNative } {
+    let hydrated = move song
+    for ls in s.library_songs {
+        if ls.id == hydrated.id {
+            hydrated.liked = ls.liked
+            hydrated.downloaded = ls.downloaded
+            hydrated.local_path = ls.local_path.clone()
+            if hydrated.duration_sec == 0 { hydrated.duration_sec = ls.duration_sec }
+            break
+        }
+    }
+
+    let dur_ms: i64 = if hydrated.duration_sec > 0 { (hydrated.duration_sec * 1000).to_i64() } else { 210_000i64 }
+    let sid = hydrated.id.clone()
+    let stitle = hydrated.title.clone()
+    let sartist = hydrated.artist.clone()
+    let salbum = hydrated.album.clone()
+    let sdur = hydrated.duration_sec
+    let sthumb = hydrated.thumbnail_url.clone()
+    let slocal = hydrated.local_path.clone()
+
+    if !sthumb.is_empty() {
+        if s.art_seeds.lookup(sthumb) is .Some(seed) {
+            s.active_seed = seed
+            s.ambient_bg_dirty = true
+        } else {
+            request_art_if_needed(mut s, sthumb, art_tx)
+        }
+        // Fetch dedicated 512x512 HD artwork on parallel art pool (never blocks audio!)
+        if s.current_hd_art_url != sthumb {
+            let _ = art_tx.try_send(ArtJob.FetchHdArt { url: sthumb.clone() })
+        }
+    }
+
+    // Use gapless pre-resolved stream URL if ready!
+    let cached_url = if s.prefetched_song_id == sid { s.prefetched_stream_url.clone() } else { "" }
+    s.prefetched_song_id = ""
+    s.prefetched_stream_url = ""
+    s.prefetch_requested_id = ""
+
+    s.current_song = .Some(hydrated.clone())
+    s.audio_state = .Buffering
+    s.position_ms = seek_ms
+    s.duration_ms = dur_ms
+    s.current_stream_url = ""
+
+    if seek_ms == 0 {
+        let _ = try { db_record_play(hydrated, now_unix_sec())?; () } catch { _ => () }
+        refresh_db_views(mut s)
+    }
+
+    sync_discord_presence(s)
+
+    let _ = jobs.try_send(WorkerJob.ResolveAndPlay {
+        song: hydrated.clone()
+        seek_ms
+        quality: s.settings.audio_quality
+        tempo: s.settings.tempo
+        pitch: s.settings.pitch
+        skip_silence: s.settings.skip_silence
+        normalize: s.settings.normalize_audio
+        volume: if s.muted { 0.0 } else { s.settings.volume }
+        eq_preset: s.settings.eq_preset
+        eq_bass_db: s.settings.eq_bass_db
+        eq_treble_db: s.settings.eq_treble_db
+        buffer_frames: s.settings.buffer_frames
+        cached_url
+        cookie: s.settings.cookie.clone()
+    })
+
+    // Fetch multi-source word-synced lyrics (Apple Music TTML -> BetterLyrics -> LRCLIB Word-Sync -> YouTube Music)
+    if s.settings.lyrics_enabled && s.lyrics.song_id != sid {
+        s.lyrics_loading = true
+        s.lyrics = LyricsDoc { song_id: sid.clone() }
+        let _ = jobs.try_send(WorkerJob.FetchLyrics {
+            song_id: sid.clone()
+            title: stitle
+            artist: sartist
+            album: salbum
+            duration_sec: sdur
+            local_path: slocal
+            cookie: s.settings.cookie.clone()
+        })
+    }
+
+    // Fetch Related tracks & Auto-Radio for YouTube tracks
+    if !sid.starts_with("local:") {
+        s.related_sections.clear()
+        let _ = jobs.try_send(WorkerJob.FetchRelated { video_id: sid.clone(), cookie: s.settings.cookie.clone() })
+        if s.settings.auto_radio && s.queue.len() <= 1 {
+            let _ = jobs.try_send(WorkerJob.FetchRadio { video_id: sid, cookie: s.settings.cookie.clone() })
+        }
+    }
+}
+
+priv fn enqueue_and_play(
+    mut s: AppState,
+    move songs: Vec<Song>,
+    start_idx: u64,
+    shuffle: bool,
+    context: str,
+    jobs: std.sync.Sink<WorkerJob>,
+    art_tx: std.sync.Sink<ArtJob>,
+) needs { sql.Db, std.sys.Clock, DiscordNative } {
+    if songs.is_empty() { return }
+    let list = move songs
+    if shuffle && list.len() > 1 {
+        let seed = (now_unix_sec().to_u64() ^ s.tick_count ^ 0x9E3779B97F4A7C15u64)
+        let n = list.len()
+        let i: u64 = n - 1
+        while i > 0 {
+            seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            let j = (seed >> 16) % (i + 1)
+            let tmp = list[i].clone()
+            list[i] = list[j].clone()
+            list[j] = move tmp
+            i -= 1
+        }
+    }
+    let idx = if start_idx < list.len() { start_idx } else { 0 }
+    let first = list[idx].clone()
+    s.queue = move list
+    s.queue_index = idx
+    s.shuffle_on = shuffle
+    s.playing_context = context.clone()
+    start_playing_song(mut s, move first, 0, jobs, art_tx)
+}
+
+priv fn advance_track(mut s: AppState, forward: bool, jobs: std.sync.Sink<WorkerJob>, art_tx: std.sync.Sink<ArtJob>) needs { sql.Db, std.sys.Clock, AudioNative, DiscordNative } {
+    if s.queue.is_empty() { return }
+    if forward {
+        if s.repeat_mode == .One {
+            let cur = s.queue[s.queue_index].clone()
+            start_playing_song(mut s, move cur, 0, jobs, art_tx)
+            return
+        }
+        if s.queue_index + 1 < s.queue.len() {
+            s.queue_index += 1
+            let nxt = s.queue[s.queue_index].clone()
+            start_playing_song(mut s, move nxt, 0, jobs, art_tx)
+        } else if s.repeat_mode == .All {
+            s.queue_index = 0
+            let nxt = s.queue[0].clone()
+            start_playing_song(mut s, move nxt, 0, jobs, art_tx)
+        } else {
+            audio_stop()
+            s.audio_state = .Stopped
+            sync_discord_presence(s)
+        }
+    } else {
+        if s.position_ms > 3500 {
+            let cur = s.queue[s.queue_index].clone()
+            start_playing_song(mut s, move cur, 0, jobs, art_tx)
+        } else if s.queue_index > 0 {
+            s.queue_index -= 1
+            let prev = s.queue[s.queue_index].clone()
+            start_playing_song(mut s, move prev, 0, jobs, art_tx)
+        } else if s.repeat_mode == .All {
+            s.queue_index = s.queue.len() - 1
+            let prev = s.queue[s.queue_index].clone()
+            start_playing_song(mut s, move prev, 0, jobs, art_tx)
+        }
+    }
+}
+
+priv fn reapply_audio_effects(mut s: AppState, jobs: std.sync.Sink<WorkerJob>, art_tx: std.sync.Sink<ArtJob>) needs { sql.Db, std.sys.Clock, AudioNative, DiscordNative } {
+    if s.current_song is .Some(cs) {
+        let pos = s.position_ms
+        if !s.current_stream_url.is_empty() {
+            let _ = audio_play(
+                s.current_stream_url,
+                pos,
+                s.settings.tempo,
+                s.settings.pitch,
+                s.settings.skip_silence,
+                s.settings.normalize_audio,
+                if s.muted { 0.0 } else { s.settings.volume },
+                s.settings.eq_preset,
+                s.settings.eq_bass_db,
+                s.settings.eq_treble_db,
+                s.settings.buffer_frames,
+            )
+            s.audio_state = .Buffering
+        } else {
+            start_playing_song(mut s, cs.clone(), pos, jobs, art_tx)
+        }
+    }
+}
+
+priv fn navigate_back(mut s: AppState) {
+    if s.overlay != .None {
+        s.overlay = .None
+    } else if !s.nav_stack.is_empty() {
+        s.fwd_stack.push(s.screen)
+        s.screen = s.nav_stack.pop() catch { _ => .Home }
+    } else {
+        s.screen = .Home
+    }
+}
+
+priv fn navigate_forward(mut s: AppState) {
+    if !s.fwd_stack.is_empty() {
+        s.nav_stack.push(s.screen)
+        s.screen = s.fwd_stack.pop() catch { _ => .Home }
+        s.overlay = .None
+    }
+}
+
+priv fn handle_msg(
+    mut s: AppState,
+    move msg: Msg,
+    mut cmds: ui.Cmds<Msg>,
+    jobs: std.sync.Sink<WorkerJob>,
+    art_tx: std.sync.Sink<ArtJob>,
+) needs { sql.Db, std.sys.Clock, std.sys.Fs, AudioNative, DiscordNative, WindowNative } {
+    match move msg {
+        .Tick => {
+            s.tick_count += 1
+            if s.tick_count % 20 == 0 {
+                s.discord_connected = discord_is_connected()
+            }
+            if s.toast_ticks > 0 {
+                s.toast_ticks -= 1
+                if s.toast_ticks == 0 { s.toast_text = "" }
+            }
+            if s.current_song is .Some(_) && !s.current_stream_url.is_empty() {
+                let prev_st = s.audio_state
+                let st = audio_state()
+                s.audio_state = st
+                if st == .Playing || st == .Paused {
+                    let pos = audio_pos_ms()
+                    if pos >= 0 { s.position_ms = pos }
+                }
+                if prev_st != st && (st == .Playing || st == .Paused) {
+                    sync_discord_presence(s)
+                }
+                if st == .Playing {
+                    s.eq_bands = audio_bands()
+                    // Gapless Playback: pre-resolve the next track's stream URL 15s before current track ends!
+                    if s.settings.gapless_playback && s.duration_ms > 20_000 && s.position_ms + 15_000 >= s.duration_ms {
+                        if s.queue_index + 1 < s.queue.len() {
+                            let nxt = s.queue[s.queue_index + 1]
+                            if !nxt.id.starts_with("local:") && s.prefetch_requested_id != nxt.id {
+                                s.prefetch_requested_id = nxt.id.clone()
+                                let _ = jobs.try_send(WorkerJob.PreResolveNext {
+                                    song_id: nxt.id.clone()
+                                    quality: s.settings.audio_quality
+                                    cookie: s.settings.cookie.clone()
+                                })
+                            }
+                        }
+                    }
+                } else {
+                    s.eq_bands = [0.0, 0.0, 0.0, 0.0, 0.0]
+                }
+                if st == .Ended {
+                    advance_track(mut s, true, jobs, art_tx)
+                }
+            }
+            if s.sleep_remaining_ms > 0 {
+                let now_ms = now_unix_ms()
+                if s.sleep_last_tick_ms > 0 && now_ms > s.sleep_last_tick_ms {
+                    s.sleep_remaining_ms -= (now_ms - s.sleep_last_tick_ms)
+                }
+                s.sleep_last_tick_ms = now_ms
+                if s.sleep_remaining_ms <= 0 {
+                    s.sleep_remaining_ms = 0
+                    audio_pause()
+                    s.audio_state = .Paused
+                    show_toast(mut s, "Sleep timer finished — playback paused")
+                }
+            }
+        }
+        .Navigate { screen } => {
+            if s.screen != screen {
+                s.nav_stack.push(s.screen)
+                s.fwd_stack.clear()
+                s.screen = screen
+            }
+            s.overlay = .None
+            if screen == .Explore && s.explore_sections.is_empty() && !s.explore_loading {
+                s.explore_loading = true
+                let _ = jobs.try_send(WorkerJob.LoadExplore { cookie: s.settings.cookie.clone() })
+            }
+            if screen == .LocalFiles && s.local_songs.is_empty() && !s.settings.local_music_dir.is_empty() {
+                let _ = jobs.try_send(WorkerJob.ScanLocalFolder { dir: s.settings.local_music_dir.clone() })
+            }
+            if screen == .History || screen == .Library {
+                refresh_db_views(mut s)
+                if screen == .Library {
+                    prefetch_library_tab_art(mut s, art_tx)
+                } else {
+                    let h_songs: Vec<Song> = []
+                    for h in s.history { h_songs.push(h.song.clone()) }
+                    prefetch_songs_art(mut s, h_songs.view_of(), 20, art_tx)
+                }
+            }
+        }
+        .GoBack => navigate_back(mut s)
+        .GoForward => navigate_forward(mut s)
+        .StartGoogleSignIn => {
+            if !s.signing_in {
+                s.signing_in = true
+                show_toast(mut s, "Opening Google Sign-In window...")
+                let _ = jobs.try_send(WorkerJob.SignInGoogle {
+                    profile_dir: s.auth_profile_dir.clone()
+                    script_path: s.signin_script_path.clone()
+                })
+            }
+        }
+        .SignOutGoogle => {
+            s.settings.cookie = ""
+            s.account = AccountInfo {}
+            s.cloud = CloudLibraryData {}
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            s.home_loading = true
+            let _ = jobs.try_send(WorkerJob.LoadHome { cookie: "", mood_params: "" })
+            s.overlay = .None
+            show_toast(mut s, "Signed out of YouTube Music")
+        }
+        .RefreshCloudLibrary => {
+            if !s.settings.cookie.is_empty() {
+                s.cloud_loading = true
+                let _ = jobs.try_send(WorkerJob.LoadCloudLibrary { cookie: s.settings.cookie.clone() })
+                let _ = jobs.try_send(WorkerJob.LoadHome { cookie: s.settings.cookie.clone(), mood_params: mood_to_params(s.active_mood) })
+                show_toast(mut s, "Syncing your YouTube Music library...")
+            }
+        }
+        .SelectMood { mood } => {
+            s.active_mood = mood.clone()
+            s.home_loading = true
+            s.quick_picks_page = 0
+            let _ = jobs.try_send(WorkerJob.LoadHome { cookie: s.settings.cookie.clone(), mood_params: mood_to_params(mood) })
+        }
+        .QuickPicksPage { delta } => {
+            if delta < 0 {
+                if s.quick_picks_page > 0 { s.quick_picks_page -= 1 }
+            } else {
+                s.quick_picks_page += 1
+            }
+        }
+        .LibraryRowPage { .. } => {}
+        .RefreshHome => {
+            s.home_loading = true
+            s.home_error = ""
+            let _ = jobs.try_send(WorkerJob.LoadHome { cookie: s.settings.cookie.clone(), mood_params: mood_to_params(s.active_mood) })
+        }
+        .ShuffleQuickPicks => {
+            let pool: Vec<Song> = []
+            for sec in s.home_sections {
+                for it in sec.items {
+                    if it is .Track { song } { pool.push(song.clone()) }
+                }
+            }
+            if pool.is_empty() {
+                for ls in s.library_songs { pool.push(ls.clone()) }
+            }
+            if !pool.is_empty() {
+                enqueue_and_play(mut s, move pool, 0, true, "Quick picks", jobs, art_tx)
+            }
+        }
+        .SetLibraryTab { tab } => {
+            s.library_tab = tab
+            s.screen = .Library
+            s.overlay = .None
+            prefetch_library_tab_art(mut s, art_tx)
+        }
+        .SetLibrarySource { src } => { s.library_source = src }
+        .LocalDirChanged { dir } => { s.settings.local_music_dir = dir }
+        .ScanLocalMusic => {
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            let _ = jobs.try_send(WorkerJob.ScanLocalFolder { dir: s.settings.local_music_dir.clone() })
+            show_toast(mut s, "Scanning local music folder...")
+        }
+        .SearchInputChanged { text } => {
+            s.search_query = text.clone()
+            if s.screen != .Search && !text.is_empty() {
+                s.nav_stack.push(s.screen)
+                s.screen = .Search
+            }
+            if text.trim().len() >= 2 {
+                let _ = jobs.try_send(WorkerJob.Suggestions { input: text, cookie: s.settings.cookie.clone() })
+            } else {
+                s.search_suggestions.clear()
+            }
+        }
+        .SearchSubmit => {
+            let q = s.search_query.trim()
+            if !q.is_empty() {
+                if s.screen != .Search {
+                    s.nav_stack.push(s.screen)
+                    s.screen = .Search
+                }
+                s.overlay = .None
+                s.search_loading = true
+                s.search_suggestions.clear()
+                let _ = try { db_save_search_query(q, now_unix_sec())?; () } catch { _ => () }
+                s.search_history = db_load_search_history() catch { _ => [] }
+                let _ = jobs.try_send(WorkerJob.Search { query: q, filter: s.search_filter, cookie: s.settings.cookie.clone() })
+            }
+        }
+        .SearchPickQuery { query } => {
+            s.search_query = query.clone()
+            s.search_loading = true
+            s.search_suggestions.clear()
+            if s.screen != .Search {
+                s.nav_stack.push(s.screen)
+                s.screen = .Search
+            }
+            s.overlay = .None
+            let _ = try { db_save_search_query(query, now_unix_sec())?; () } catch { _ => () }
+            s.search_history = db_load_search_history() catch { _ => [] }
+            let _ = jobs.try_send(WorkerJob.Search { query, filter: s.search_filter, cookie: s.settings.cookie.clone() })
+        }
+        .SearchSetFilter { filter } => {
+            s.search_filter = filter
+            let q = s.search_query.trim()
+            if !q.is_empty() {
+                s.search_loading = true
+                let _ = jobs.try_send(WorkerJob.Search { query: q, filter, cookie: s.settings.cookie.clone() })
+            }
+        }
+        .FocusSearch => {
+            if s.screen != .Search {
+                s.nav_stack.push(s.screen)
+                s.screen = .Search
+            }
+            s.overlay = .None
+            cmds.focus(ui.key("root").child("app_frame").child("workspace_stack").child("shell_col").child("top_bar").child("search_pill").child("search_field"))
+        }
+        .OpenAlbum { browse_id } => {
+            s.nav_stack.push(s.screen)
+            s.screen = .AlbumView
+            s.overlay = .None
+            s.detail_loading = true
+            s.current_album = .None
+            let _ = jobs.try_send(WorkerJob.LoadAlbum { browse_id, cookie: s.settings.cookie.clone() })
+        }
+        .OpenArtist { browse_id } => {
+            s.nav_stack.push(s.screen)
+            s.screen = .ArtistView
+            s.overlay = .None
+            s.detail_loading = true
+            s.current_artist = .None
+            let _ = jobs.try_send(WorkerJob.LoadArtist { browse_id, cookie: s.settings.cookie.clone() })
+        }
+        .OpenPlaylist { id, is_local } => {
+            s.nav_stack.push(s.screen)
+            s.screen = .PlaylistView
+            s.overlay = .None
+            if is_local {
+                let pl_title = "Playlist"
+                for pl in s.playlists { if pl.id == id { pl_title = pl.title.clone(); break } }
+                let songs = db_load_playlist_songs(id) catch { _ => [] }
+                s.detail_loading = false
+                s.current_playlist = .Some(PlaylistDetail {
+                    playlist: PlaylistSummary { id, title: pl_title, author: "Local Playlist", song_count: "${songs.len()} songs", is_local: true }
+                    songs: move songs
+                })
+            } else {
+                s.detail_loading = true
+                s.current_playlist = .None
+                let _ = jobs.try_send(WorkerJob.LoadPlaylist { playlist_id: id, cookie: s.settings.cookie.clone() })
+            }
+        }
+        .PlayAlbumAll { shuffle } => {
+            if s.current_album is .Some(al) {
+                enqueue_and_play(mut s, al.songs.clone(), 0, shuffle, al.album.title.clone(), jobs, art_tx)
+            }
+        }
+        .PlayArtistShuffle => {
+            if s.current_artist is .Some(ar) {
+                enqueue_and_play(mut s, ar.songs.clone(), 0, true, ar.artist.name.clone(), jobs, art_tx)
+            }
+        }
+        .StartArtistRadio => {
+            if s.current_artist is .Some(ar) {
+                if !ar.songs.is_empty() {
+                    let first = ar.songs[0].clone()
+                    enqueue_and_play(mut s, [first.clone()], 0, false, "${ar.artist.name} radio", jobs, art_tx)
+                    let _ = jobs.try_send(WorkerJob.FetchRadio { video_id: first.id, cookie: s.settings.cookie.clone() })
+                }
+            }
+        }
+        .PlayPlaylistAll { shuffle } => {
+            if s.current_playlist is .Some(pl) {
+                enqueue_and_play(mut s, pl.songs.clone(), 0, shuffle, pl.playlist.title.clone(), jobs, art_tx)
+            }
+        }
+        .PlaySong { song } => {
+            let ctx = if !song.album.is_empty() { song.album.clone() } else { "${song.artist} radio" }
+            enqueue_and_play(mut s, [move song], 0, false, ctx, jobs, art_tx)
+        }
+        .PlaySongInContext { songs, index, context } => {
+            enqueue_and_play(mut s, move songs, index, false, context, jobs, art_tx)
+        }
+        .PlaySongFromQueue { index } => {
+            if index < s.queue.len() {
+                s.queue_index = index
+                let target = s.queue[index].clone()
+                start_playing_song(mut s, move target, 0, jobs, art_tx)
+            }
+        }
+        .PlayLibrarySongs { shuffle } => {
+            let list: Vec<Song> = []
+            for cs in s.cloud.liked_songs { list.push(cs.clone()) }
+            for ls in s.library_songs { list.push(ls.clone()) }
+            for loc in s.local_songs { list.push(loc.clone()) }
+            enqueue_and_play(mut s, move list, 0, shuffle, "Library", jobs, art_tx)
+        }
+        .TogglePlayPause => {
+            if s.audio_state == .Playing {
+                audio_pause()
+                s.audio_state = .Paused
+                sync_discord_presence(s)
+            } else if s.audio_state == .Paused {
+                audio_resume()
+                s.audio_state = .Playing
+                sync_discord_presence(s)
+            } else if s.current_song is .Some(cs) {
+                start_playing_song(mut s, cs.clone(), s.position_ms, jobs, art_tx)
+            }
+        }
+        .NextTrack => advance_track(mut s, true, jobs, art_tx)
+        .PrevTrack => advance_track(mut s, false, jobs, art_tx)
+        .SeekToRatio { ratio } => {
+            if s.duration_ms > 0 {
+                let target = (std.num.clamp<f32>(ratio, 0.0, 1.0) * s.duration_ms.to_f32()).to_i64()
+                s.position_ms = target
+                if !s.current_stream_url.is_empty() {
+                    let _ = audio_play(s.current_stream_url, target, s.settings.tempo, s.settings.pitch, s.settings.skip_silence, s.settings.normalize_audio, if s.muted { 0.0 } else { s.settings.volume }, s.settings.eq_preset, s.settings.eq_bass_db, s.settings.eq_treble_db, s.settings.buffer_frames)
+                    s.audio_state = .Buffering
+                    sync_discord_presence(s)
+                } else if s.current_song is .Some(cs) {
+                    start_playing_song(mut s, cs.clone(), target, jobs, art_tx)
+                }
+            }
+        }
+        .SeekToMs { ms } => {
+            let target = std.num.clamp<i64>(ms, 0, std.num.max<i64>(s.duration_ms, ms))
+            s.position_ms = target
+            if !s.current_stream_url.is_empty() {
+                let _ = audio_play(s.current_stream_url, target, s.settings.tempo, s.settings.pitch, s.settings.skip_silence, s.settings.normalize_audio, if s.muted { 0.0 } else { s.settings.volume }, s.settings.eq_preset, s.settings.eq_bass_db, s.settings.eq_treble_db, s.settings.buffer_frames)
+                s.audio_state = .Buffering
+                sync_discord_presence(s)
+            }
+        }
+        .SeekDeltaMs { delta } => {
+            let next_pos = std.num.clamp<i64>(s.position_ms + delta, 0, std.num.max<i64>(s.duration_ms, 0))
+            s.position_ms = next_pos
+            if !s.current_stream_url.is_empty() {
+                let _ = audio_play(s.current_stream_url, next_pos, s.settings.tempo, s.settings.pitch, s.settings.skip_silence, s.settings.normalize_audio, if s.muted { 0.0 } else { s.settings.volume }, s.settings.eq_preset, s.settings.eq_bass_db, s.settings.eq_treble_db, s.settings.buffer_frames)
+                sync_discord_presence(s)
+            }
+        }
+        .CycleRepeat => {
+            s.repeat_mode = match s.repeat_mode { .Off => .All, .All => .One, .One => .Off }
+            show_toast(mut s, match s.repeat_mode { .Off => "Repeat: Off", .All => "Repeat: All", .One => "Repeat: One" })
+        }
+        .ToggleShuffle => {
+            s.shuffle_on = !s.shuffle_on
+            show_toast(mut s, if s.shuffle_on { "Shuffle On" } else { "Shuffle Off" })
+        }
+        .SetVolume { vol } => {
+            s.settings.volume = std.num.clamp<f32>(vol, 0.0, 1.0)
+            s.muted = s.settings.volume <= 0.005
+            audio_set_volume(s.settings.volume)
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+        }
+        .ToggleMute => {
+            if s.muted {
+                s.muted = false
+                let v = if s.prev_volume > 0.05 { s.prev_volume } else { 0.75 }
+                s.settings.volume = v
+                audio_set_volume(v)
+            } else {
+                s.prev_volume = s.settings.volume
+                s.muted = true
+                audio_set_volume(0.0)
+            }
+        }
+        .ToggleLikeSong { song } => {
+            let next_liked = !song_is_liked(s, song.id)
+            let _ = try { db_set_liked(song, next_liked, now_unix_sec())?; () } catch { _ => () }
+            refresh_db_views(mut s)
+            show_toast(mut s, if next_liked { "Added to Favorites" } else { "Removed from Favorites" })
+        }
+        .ToggleLikeCurrent => {
+            if s.current_song is .Some(cs) {
+                let next_liked = !song_is_liked(s, cs.id)
+                let _ = try { db_set_liked(cs, next_liked, now_unix_sec())?; () } catch { _ => () }
+                refresh_db_views(mut s)
+                let updated = cs.clone()
+                updated.liked = next_liked
+                s.current_song = .Some(move updated)
+                show_toast(mut s, if next_liked { "Added to Favorites" } else { "Removed from Favorites" })
+            }
+        }
+        .DownloadSong { song } => {
+            let _ = try { std.sys.Fs.make_dir_all(s.downloads_dir)?; () } catch { _ => () }
+            let dest = std.path.join(s.downloads_dir, "${song.id}.m4a")
+            show_toast(mut s, "Downloading \"${song.title}\"...")
+            let _ = jobs.try_send(WorkerJob.DownloadSong { song, dest_path: dest, quality: s.settings.audio_quality, cookie: s.settings.cookie.clone() })
+        }
+        .DownloadCurrent => {
+            if s.current_song is .Some(cs) {
+                let _ = try { std.sys.Fs.make_dir_all(s.downloads_dir)?; () } catch { _ => () }
+                let dest = std.path.join(s.downloads_dir, "${cs.id}.m4a")
+                show_toast(mut s, "Downloading \"${cs.title}\"...")
+                let _ = jobs.try_send(WorkerJob.DownloadSong { song: cs.clone(), dest_path: dest, quality: s.settings.audio_quality, cookie: s.settings.cookie.clone() })
+            }
+        }
+        .AddSongToQueue { song } => {
+            s.queue.push(song.clone())
+            show_toast(mut s, "Added \"${song.title}\" to queue")
+        }
+        .RemoveFromQueue { index } => {
+            if index < s.queue.len() {
+                let next_q: Vec<Song> = []
+                for i in 0..s.queue.len() { if i != index { next_q.push(s.queue[i].clone()) } }
+                s.queue = move next_q
+                if s.queue_index >= s.queue.len() && !s.queue.is_empty() { s.queue_index = s.queue.len() - 1 }
+            }
+        }
+        .ResetQueue => {
+            if s.current_song is .Some(cs) {
+                s.queue = [cs.clone()]
+                s.queue_index = 0
+                show_toast(mut s, "Queue reset to current song")
+            }
+        }
+        .ClearQueue => {
+            s.queue.clear()
+            s.queue_index = 0
+            show_toast(mut s, "Queue cleared")
+        }
+        .StartRadioFromCurrent => {
+            if s.current_song is .Some(cs) {
+                let _ = jobs.try_send(WorkerJob.FetchRadio { video_id: cs.id.clone(), cookie: s.settings.cookie.clone() })
+                show_toast(mut s, "Fetching radio queue...")
+            }
+        }
+        .OpenOverlay { overlay } => { s.overlay = overlay }
+        .CloseOverlay => { s.overlay = .None }
+        .SetNowPlayingTab { tab } => { s.now_playing_tab = tab }
+        .ToggleQueueSidebar => {
+            s.settings.show_queue_sidebar = !s.settings.show_queue_sidebar
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+        }
+        .TogglePlayerLyrics => {
+            if s.overlay != .FullPlayer {
+                s.overlay = .FullPlayer
+                s.now_playing_tab = .Lyrics
+            } else {
+                s.now_playing_tab = if s.now_playing_tab == .Lyrics { .UpNext } else { .Lyrics }
+            }
+        }
+        .ToggleLyricsTranslation => {
+            s.show_lyrics_translation = !s.show_lyrics_translation
+            if s.show_lyrics_translation && !s.lyrics.lines.is_empty() && s.lyrics.lines[0].translation.is_empty() {
+                let _ = jobs.try_send(WorkerJob.TranslateLyrics { song_id: s.lyrics.song_id.clone(), lines: s.lyrics.lines.clone() })
+            }
+        }
+        .SetSleepTimer { minutes } => {
+            if minutes == 0 {
+                s.sleep_remaining_ms = 0
+                show_toast(mut s, "Sleep timer off")
+            } else {
+                s.sleep_remaining_ms = (minutes * 60_000).to_i64()
+                s.sleep_last_tick_ms = now_unix_ms()
+                show_toast(mut s, "Sleep timer: ${minutes} min")
+            }
+            s.overlay = .None
+        }
+        .ToggleSkipSilence => {
+            s.settings.skip_silence = !s.settings.skip_silence
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            reapply_audio_effects(mut s, jobs, art_tx)
+        }
+        .ToggleNormalize => {
+            s.settings.normalize_audio = !s.settings.normalize_audio
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            reapply_audio_effects(mut s, jobs, art_tx)
+        }
+        .SetTempo { tempo } => {
+            s.settings.tempo = std.num.clamp<f32>(tempo, 0.5, 2.0)
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            reapply_audio_effects(mut s, jobs, art_tx)
+        }
+        .SetPitch { pitch } => {
+            s.settings.pitch = std.num.clamp<f32>(pitch, -12.0, 12.0)
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            reapply_audio_effects(mut s, jobs, art_tx)
+        }
+        .ResetAudioEffects => {
+            s.settings.tempo = 1.0
+            s.settings.pitch = 0.0
+            s.settings.skip_silence = false
+            s.settings.normalize_audio = true
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            reapply_audio_effects(mut s, jobs, art_tx)
+        }
+        .SetSongsFilter { filter } => { s.songs_filter = filter }
+        .NewPlaylistNameChanged { name } => { s.new_playlist_name = name }
+        .CreatePlaylist => {
+            let nm = s.new_playlist_name.trim()
+            if !nm.is_empty() {
+                let pid = "local_${now_unix_sec()}_${s.playlists.len()}"
+                let _ = try { db_create_playlist(pid, nm, now_unix_sec())?; () } catch { _ => () }
+                s.new_playlist_name = ""
+                refresh_db_views(mut s)
+                show_toast(mut s, "Created playlist \"${nm}\"")
+            }
+        }
+        .DeletePlaylist { id } => {
+            let _ = try { db_delete_playlist(id)?; () } catch { _ => () }
+            refresh_db_views(mut s)
+        }
+        .OpenAddToPlaylist { song } => {
+            s.add_to_playlist_target = .Some(move song)
+            refresh_db_views(mut s)
+            s.overlay = .AddToPlaylistSheet
+        }
+        .ConfirmAddToPlaylist { playlist_id } => {
+            if s.add_to_playlist_target is .Some(song) {
+                let _ = try { db_add_to_playlist(playlist_id, song, now_unix_sec())?; () } catch { _ => () }
+                refresh_db_views(mut s)
+                show_toast(mut s, "Added to playlist")
+            }
+            s.overlay = .None
+        }
+        .RemoveSongFromOpenPlaylist { song_id } => {
+            if s.current_playlist is .Some(pl) {
+                let pid = pl.playlist.id.clone()
+                let _ = try { db_remove_from_playlist(pid, song_id)?; () } catch { _ => () }
+                let songs = db_load_playlist_songs(pid) catch { _ => [] }
+                s.current_playlist = .Some(PlaylistDetail {
+                    playlist: PlaylistSummary { id: pid, title: pl.playlist.title.clone(), author: pl.playlist.author.clone(), song_count: "${songs.len()} songs", is_local: true }
+                    songs: move songs
+                })
+                refresh_db_views(mut s)
+            }
+        }
+        .ClearHistory => {
+            let _ = try { db_clear_history()?; () } catch { _ => () }
+            refresh_db_views(mut s)
+            show_toast(mut s, "Local history cleared")
+        }
+        .SetSettingsTab { tab } => { s.settings_tab = tab }
+        .SetMapleTheme { theme } => {
+            s.settings.theme = theme
+            s.ambient_bg_dirty = true
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+        }
+        .ToggleDynamicTheme => {
+            s.settings.dynamic_theme = !s.settings.dynamic_theme
+            s.ambient_bg_dirty = true
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+        }
+        .SetPageWidth { width } => {
+            s.settings.page_width = width
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+        }
+        .ToggleTranslucentPlayer => {
+            s.settings.translucent_player = !s.settings.translucent_player
+            s.ambient_bg_dirty = true
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+        }
+        .ToggleReduceMotion => {
+            s.settings.reduce_motion = !s.settings.reduce_motion
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+        }
+        .SetLyricsFontScale { scale } => {
+            s.settings.lyrics_font_scale = std.num.clamp<f32>(scale, 0.80, 1.35)
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+        }
+        .SetStartupScreen { screen } => {
+            s.settings.startup_screen = screen
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+        }
+        .ToggleGaplessPlayback => {
+            s.settings.gapless_playback = !s.settings.gapless_playback
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+        }
+        .ToggleAutoRadio => {
+            s.settings.auto_radio = !s.settings.auto_radio
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+        }
+        .ToggleLyricsEnabled => {
+            s.settings.lyrics_enabled = !s.settings.lyrics_enabled
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+        }
+        .ToggleLyricsSyllableFade => {
+            s.settings.lyrics_syllable_fade = !s.settings.lyrics_syllable_fade
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+        }
+        .ToggleAutoTranslateLyrics => {
+            s.settings.auto_translate_lyrics = !s.settings.auto_translate_lyrics
+            s.show_lyrics_translation = s.settings.auto_translate_lyrics
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+        }
+        .ToggleCompactMode => {
+            s.settings.compact_mode = !s.settings.compact_mode
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+        }
+        .SetAudioQuality { quality } => {
+            s.settings.audio_quality = quality
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            show_toast(mut s, match quality {
+                .High => "Quality set to High (AAC up to 256 kbps)"
+                .Medium => "Quality set to Normal (128 kbps)"
+                .Low => "Quality set to Low (48 kbps)"
+            })
+        }
+        .SetEqPreset { preset } => {
+            s.settings.eq_preset = preset
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            reapply_audio_effects(mut s, jobs, art_tx)
+        }
+        .SetEqBass { db } => {
+            s.settings.eq_bass_db = std.num.clamp<f32>(db, -12.0, 12.0)
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            reapply_audio_effects(mut s, jobs, art_tx)
+        }
+        .SetEqTreble { db } => {
+            s.settings.eq_treble_db = std.num.clamp<f32>(db, -12.0, 12.0)
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            reapply_audio_effects(mut s, jobs, art_tx)
+        }
+        .SetBufferFrames { frames } => {
+            s.settings.buffer_frames = std.num.clamp<u64>(frames, 256, 4096)
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            reapply_audio_effects(mut s, jobs, art_tx)
+        }
+        .ResetEq => {
+            s.settings.eq_preset = .Flat
+            s.settings.eq_bass_db = 0.0
+            s.settings.eq_treble_db = 0.0
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            reapply_audio_effects(mut s, jobs, art_tx)
+            show_toast(mut s, "Equalizer reset to Flat")
+        }
+        .ToggleDiscordEnabled => {
+            s.settings.discord_enabled = !s.settings.discord_enabled
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            sync_discord_presence(s)
+        }
+        .DiscordClientIdChanged { text } => {
+            s.settings.discord_client_id = text
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            sync_discord_presence(s)
+        }
+        .SetDiscordDisplayMode { mode } => {
+            s.settings.discord_display_mode = mode
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            sync_discord_presence(s)
+        }
+        .DiscordDetailsTplChanged { text } => {
+            s.settings.discord_details_tpl = text
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            sync_discord_presence(s)
+        }
+        .DiscordStateTplChanged { text } => {
+            s.settings.discord_state_tpl = text
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            sync_discord_presence(s)
+        }
+        .DiscordLargeTextTplChanged { text } => {
+            s.settings.discord_large_text_tpl = text
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            sync_discord_presence(s)
+        }
+        .DiscordButtonLabelChanged { text } => {
+            s.settings.discord_button_label = text
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            sync_discord_presence(s)
+        }
+        .ToggleDiscordShowArt => {
+            s.settings.discord_show_art = !s.settings.discord_show_art
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            sync_discord_presence(s)
+        }
+        .ToggleDiscordShowTimestamps => {
+            s.settings.discord_show_timestamps = !s.settings.discord_show_timestamps
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            sync_discord_presence(s)
+        }
+        .ToggleDiscordShowButton => {
+            s.settings.discord_show_button = !s.settings.discord_show_button
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            sync_discord_presence(s)
+        }
+        .ToggleDiscordShowPaused => {
+            s.settings.discord_show_paused = !s.settings.discord_show_paused
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            sync_discord_presence(s)
+        }
+        .ResetDiscordDefaults => {
+            s.settings.discord_client_id = DEFAULT_DISCORD_CLIENT_ID
+            s.settings.discord_display_mode = .TrackName
+            s.settings.discord_details_tpl = "{title}"
+            s.settings.discord_state_tpl = "{artist}"
+            s.settings.discord_large_text_tpl = "{album}"
+            s.settings.discord_button_label = "Listen on YouTube Music"
+            s.settings.discord_show_art = true
+            s.settings.discord_show_timestamps = true
+            s.settings.discord_show_button = true
+            s.settings.discord_show_paused = true
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            sync_discord_presence(s)
+            show_toast(mut s, "Discord Rich Presence reset to defaults")
+        }
+        .CookieChanged { text } => { s.settings.cookie = text }
+        .SaveCookie => {
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            if !s.settings.cookie.is_empty() {
+                s.cloud_loading = true
+                let _ = jobs.try_send(WorkerJob.FetchAccount { cookie: s.settings.cookie.clone() })
+                let _ = jobs.try_send(WorkerJob.LoadCloudLibrary { cookie: s.settings.cookie.clone() })
+                let _ = jobs.try_send(WorkerJob.LoadHome { cookie: s.settings.cookie.clone(), mood_params: "" })
+                s.overlay = .None
+                show_toast(mut s, "Connecting to your YouTube Music account...")
+            }
+        }
+        .DismissToast => { s.toast_text = ""; s.toast_ticks = 0 }
+        .WindowMinimize => win_minimize()
+        .WindowToggleMaximize => {
+            win_toggle_maximize()
+            s.win_maximized = win_is_maximized()
+        }
+        .WindowClose => {
+            win_close()
+            cmds.quit()
+        }
+        .Quit => cmds.quit()
+    }
+}
+
+priv fn drain_worker_events(
+    mut s: AppState,
+    events: std.sync.Channel<WorkerEvent>,
+    jobs: std.sync.Sink<WorkerJob>,
+    art_tx: std.sync.Sink<ArtJob>,
+    mut runner: ui.app.Runner<ui.app.Main, Msg>,
+) -> bool needs { ui.WindowHost, sql.Db, std.sys.Clock } {
+    let any = false
+
+    // Regenerate silky 96x54 GPU frosted blurred Maple backdrop whenever cover seed, mosaic, theme, or translucency changes
+    if s.ambient_bg_dirty {
+        let is_light = s.settings.theme == .Light
+        let seed = if s.settings.dynamic_theme { s.active_seed } else { default_seed() }
+        let bg_rgba = generate_ambient_backdrop(seed, s.mosaic_seeds.view_of(), is_light, s.settings.translucent_player)
+        let prev = s.ambient_bg_img
+        let next_id = ui.ImageId.none()
+        let _ = runner.with_window(ui.app.MAIN) { mut sh =>
+            next_id = if ui.ImageId.is_none(prev) {
+                sh.upload_image(bg_rgba.view_of(), 96u64, 54u64)
+            } else {
+                sh.replace_image(prev, bg_rgba.view_of(), 96u64, 54u64)
+            }
+        }
+        if !ui.ImageId.is_none(next_id) {
+            s.ambient_bg_img = next_id
+            s.ambient_bg_dirty = false
+            any = true
+        }
+    }
+
+    loop {
+        match events.try_recv() {
+            .Ok(ev) => {
+                any = true
+                match move ev {
+                    .GoogleSignedIn { cookie, account } => {
+                        s.signing_in = false
+                        s.settings.cookie = cookie.clone()
+                        let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+                        let _ = try { db_save_cache("account", serialize_account_cache(account))?; () } catch { _ => () }
+                        if !account.avatar_url.is_empty() {
+                            request_art_if_needed(mut s, account.avatar_url, art_tx)
+                        }
+                        let welcome = account.name.clone()
+                        s.account = move account
+                        s.overlay = .None
+                        s.cloud_loading = true
+                        s.home_loading = true
+                        let _ = jobs.try_send(WorkerJob.LoadCloudLibrary { cookie: cookie.clone() })
+                        let _ = jobs.try_send(WorkerJob.LoadHome { cookie, mood_params: "" })
+                        show_toast(mut s, "Signed in as ${welcome} — syncing your library!")
+                    }
+                    .GoogleSignInFailed { error } => {
+                        s.signing_in = false
+                        show_toast(mut s, error)
+                    }
+                    .AccountLoaded { account } => {
+                        if account.signed_in {
+                            let _ = try { db_save_cache("account", serialize_account_cache(account))?; () } catch { _ => () }
+                        }
+                        if !account.avatar_url.is_empty() {
+                            request_art_if_needed(mut s, account.avatar_url, art_tx)
+                        }
+                        s.account = move account
+                    }
+                    .CloudLibraryLoaded { data } => {
+                        s.cloud_loading = false
+                        let _ = try { db_save_cache("cloud_playlists", serialize_playlists_cache(data.playlists.view_of()))?; () } catch { _ => () }
+                        // Only prefetch the first 8 visible playlists (Sidebar Pinned + Home "From your library")!
+                        // Albums/Artists/Liked covers load lazily on-demand when you open Library -> slashes boot RAM & time!
+                        let vis_pl = std.num.min<u64>(data.playlists.len(), 8)
+                        for i in 0..vis_pl {
+                            request_art_if_needed(mut s, data.playlists[i].thumbnail_url, art_tx)
+                        }
+                        s.cloud = move data
+                        if s.screen == .Library {
+                            prefetch_library_tab_art(mut s, art_tx)
+                        }
+                    }
+                    .HomeLoaded { sections } => {
+                        s.home_loading = false
+                        s.home_error = ""
+                        if s.active_mood == "All" && !sections.is_empty() {
+                            let _ = try { db_save_cache("home_sections", serialize_home_cache(sections.view_of()))?; () } catch { _ => () }
+                        }
+                        prefetch_sections_art(mut s, sections.view_of(), art_tx)
+                        s.home_sections = move sections
+                    }
+                    .HomeFailed { error } => {
+                        s.home_loading = false
+                        if s.home_sections.is_empty() {
+                            s.home_error = error
+                        }
+                    }
+                    .ExploreLoaded { sections } => {
+                        s.explore_loading = false
+                        prefetch_sections_art(mut s, sections.view_of(), art_tx)
+                        s.explore_sections = move sections
+                    }
+                    .SearchLoaded { results } => {
+                        s.search_loading = false
+                        prefetch_songs_art(mut s, results.songs.view_of(), 12, art_tx)
+                        let al_n = std.num.min<u64>(results.albums.len(), 6)
+                        for i in 0..al_n { request_art_if_needed(mut s, results.albums[i].thumbnail_url, art_tx) }
+                        let ar_n = std.num.min<u64>(results.artists.len(), 4)
+                        for i in 0..ar_n { request_art_if_needed(mut s, results.artists[i].thumbnail_url, art_tx) }
+                        s.search_results = move results
+                    }
+                    .SuggestionsLoaded { suggestions } => { s.search_suggestions = move suggestions }
+                    .AlbumLoaded { detail } => {
+                        s.detail_loading = false
+                        request_art_if_needed(mut s, detail.album.thumbnail_url, art_tx)
+                        s.current_album = .Some(move detail)
+                    }
+                    .ArtistLoaded { detail } => {
+                        s.detail_loading = false
+                        request_art_if_needed(mut s, detail.artist.thumbnail_url, art_tx)
+                        prefetch_songs_art(mut s, detail.songs.view_of(), 8, art_tx)
+                        let al_n = std.num.min<u64>(detail.albums.len(), 6)
+                        for i in 0..al_n { request_art_if_needed(mut s, detail.albums[i].thumbnail_url, art_tx) }
+                        s.current_artist = .Some(move detail)
+                    }
+                    .PlaylistLoaded { detail } => {
+                        s.detail_loading = false
+                        request_art_if_needed(mut s, detail.playlist.thumbnail_url, art_tx)
+                        prefetch_songs_art(mut s, detail.songs.view_of(), 12, art_tx)
+                        s.current_playlist = .Some(move detail)
+                    }
+                    .RelatedLoaded { sections } => {
+                        prefetch_sections_art(mut s, sections.view_of(), art_tx)
+                        s.related_sections = move sections
+                    }
+                    .LocalFolderScanned { songs } => {
+                        let cnt = songs.len()
+                        s.local_songs = move songs
+                        show_toast(mut s, "Found ${cnt} local audio tracks")
+                    }
+                    .StreamStarted { song_id, stream_url } => {
+                        if s.current_song is .Some(cs) {
+                            if cs.id == song_id { s.current_stream_url = stream_url }
+                        }
+                    }
+                    .StreamFailed { song_id, error } => {
+                        if s.current_song is .Some(cs) {
+                            if cs.id == song_id {
+                                s.audio_state = .Error
+                                show_toast(mut s, error)
+                            }
+                        }
+                    }
+                    .NextStreamPrefetched { song_id, stream_url } => {
+                        s.prefetched_song_id = song_id
+                        s.prefetched_stream_url = stream_url
+                    }
+                    .LyricsLoaded { doc } => {
+                        s.lyrics_loading = false
+                        let has_lines = !doc.lines.is_empty()
+                        let sid = doc.song_id.clone()
+                        s.lyrics = move doc
+                        if s.show_lyrics_translation && has_lines {
+                            let _ = jobs.try_send(WorkerJob.TranslateLyrics { song_id: sid, lines: s.lyrics.lines.clone() })
+                        }
+                    }
+                    .LyricsTranslated { song_id, lines } => {
+                        if s.lyrics.song_id == song_id { s.lyrics.lines = move lines }
+                    }
+                    .RadioLoaded { songs } => {
+                        let added: u64 = 0
+                        for rs in songs {
+                            let dup = false
+                            for qs in s.queue { if qs.id == rs.id { dup = true; break } }
+                            if !dup {
+                                if added < 14 {
+                                    request_art_if_needed(mut s, rs.thumbnail_url, art_tx)
+                                }
+                                s.queue.push(rs.clone())
+                                added += 1
+                            }
+                        }
+                    }
+                    .ArtDecoded { art } => {
+                        // Hard-capped 96-slot LRU GPU texture pool (128x128 = ~6 MB RAM total forever!):
+                        // Recycles oldest slot in-place via `replace_image` so VRAM/RAM never grows unbounded!
+                        let img_id = ui.ImageId.none()
+                        if s.art_textures.lookup(art.url) is .Some(existing) {
+                            let _ = runner.with_window(ui.app.MAIN) { mut sh =>
+                                img_id = sh.replace_image(existing, art.rgba.view_of(), art.w, art.h)
+                            }
+                        } else if s.art_lru_urls.len() >= MAX_ART_SLOTS {
+                            let cur_url = match s.current_song { .Some(cs) => cs.thumbnail_url.clone(), .None => "" }
+                            let evict_ix: u64 = 0
+                            if s.art_lru_urls[0] == cur_url && s.art_lru_urls.len() > 1 {
+                                evict_ix = 1
+                            }
+                            let evict_url = s.art_lru_urls[evict_ix].clone()
+                            let next_lru: Vec<str> = []
+                            for i in 0..s.art_lru_urls.len() {
+                                if i != evict_ix { next_lru.push(s.art_lru_urls[i].clone()) }
+                            }
+                            s.art_lru_urls = move next_lru
+                            let _ = s.art_requested.remove(evict_url)
+                            let recycled = s.art_textures.remove(evict_url) ?? ui.ImageId.none()
+                            let _ = runner.with_window(ui.app.MAIN) { mut sh =>
+                                img_id = if ui.ImageId.is_none(recycled) {
+                                    sh.upload_image(art.rgba.view_of(), art.w, art.h)
+                                } else {
+                                    sh.replace_image(recycled, art.rgba.view_of(), art.w, art.h)
+                                }
+                            }
+                            if !ui.ImageId.is_none(img_id) {
+                                s.art_textures.insert(art.url.clone(), img_id)
+                                s.art_lru_urls.push(art.url.clone())
+                            } else {
+                                // Window wasn't ready yet — allow clean retry instead of stranding placeholder!
+                                let _ = s.art_requested.remove(art.url)
+                            }
+                        } else {
+                            let _ = runner.with_window(ui.app.MAIN) { mut sh =>
+                                img_id = sh.upload_image(art.rgba.view_of(), art.w, art.h)
+                            }
+                            if !ui.ImageId.is_none(img_id) {
+                                s.art_textures.insert(art.url.clone(), img_id)
+                                s.art_lru_urls.push(art.url.clone())
+                            } else {
+                                let _ = s.art_requested.remove(art.url)
+                            }
+                        }
+                        s.art_seeds.insert(art.url.clone(), art.seed)
+                        if s.mosaic_seeds.len() < 24 {
+                            s.mosaic_seeds.push(art.seed)
+                            if s.mosaic_seeds.len() % 6 == 0 { s.ambient_bg_dirty = true }
+                        }
+                        if s.current_song is .Some(cs) {
+                            if cs.thumbnail_url == art.url {
+                                s.active_seed = art.seed
+                                s.ambient_bg_dirty = true
+                            }
+                        }
+                    }
+                    .HdArtDecoded { art } => {
+                        let prev = s.current_hd_art_img
+                        let next_id = ui.ImageId.none()
+                        let _ = runner.with_window(ui.app.MAIN) { mut sh =>
+                            next_id = if ui.ImageId.is_none(prev) {
+                                sh.upload_image(art.rgba.view_of(), art.w, art.h)
+                            } else {
+                                sh.replace_image(prev, art.rgba.view_of(), art.w, art.h)
+                            }
+                        }
+                        if !ui.ImageId.is_none(next_id) {
+                            s.current_hd_art_img = next_id
+                            s.current_hd_art_url = art.url.clone()
+                        }
+                        if s.current_song is .Some(cs) {
+                            if cs.thumbnail_url == art.url {
+                                s.active_seed = art.seed
+                                s.ambient_bg_dirty = true
+                            }
+                        }
+                    }
+                    .DownloadDone { song, local_path, ok } => {
+                        if ok {
+                            let _ = try { db_set_downloaded(song, local_path, now_unix_sec())?; () } catch { _ => () }
+                            refresh_db_views(mut s)
+                            show_toast(mut s, "Downloaded \"${song.title}\"")
+                        } else {
+                            show_toast(mut s, "Download failed for \"${song.title}\"")
+                        }
+                    }
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    any
+}
+
+priv fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    let p = build_palette(s.settings.theme, s.active_seed, s.settings.dynamic_theme)
+    let root_st = v.style(ui.Style { bg: .Some(p.bg) })
+    let show_q_side = s.settings.show_queue_sidebar && s.win_w >= 1040.0
+
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        v.key(ui.KeyIn.Space, ui.Mods {}, Msg.TogglePlayPause)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.GoBack)
+        v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.SearchSubmit)
+        v.key(ui.KeyIn.Left, ui.Mods {}, Msg.SeekDeltaMs { delta: -5000 })
+        v.key(ui.KeyIn.Right, ui.Mods {}, Msg.SeekDeltaMs { delta: 5000 })
+        v.key(ui.KeyIn.Left, ui.Mods { ctrl: true }, Msg.PrevTrack)
+        v.key(ui.KeyIn.Right, ui.Mods { ctrl: true }, Msg.NextTrack)
+        v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { ctrl: true }, Msg.FocusSearch)
+        v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { ctrl: true }, Msg.TogglePlayerLyrics)
+        v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods { ctrl: true }, Msg.ToggleQueueSidebar)
+        v.key(ui.KeyIn.Char { ch: 109u32 }, ui.Mods { ctrl: true }, Msg.ToggleMute)
+
+        // Main window column: TRUE separate page for FullPlayer (ZERO background click-through!) + Persistent Bottom Bar!
+        v.col("app_frame", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.stack("workspace_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                if s.overlay == .FullPlayer {
+                    ambient_now_playing_view(mut v, s, p)
+                } else {
+                    v.col("shell_col", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        maple_top_bar(mut v, s, p)
+                        v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                            maple_sidebar(mut v, s, p, s.win_w < 820.0)
+                            v.col("main_col", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
+                                match s.screen {
+                                    .Home => draw_home_screen(mut v, s, p)
+                                    .Explore => draw_explore_screen(mut v, s, p)
+                                    .Library => draw_library_screen(mut v, s, p)
+                                    .LocalFiles => draw_local_files_screen(mut v, s, p)
+                                    .History | .Stats => draw_history_screen(mut v, s, p)
+                                    .Search => draw_search_screen(mut v, s, p)
+                                    .AlbumView => draw_album_screen(mut v, s, p)
+                                    .ArtistView => draw_artist_screen(mut v, s, p)
+                                    .PlaylistView => draw_playlist_screen(mut v, s, p)
+                                    .Settings => draw_settings_screen(mut v, s, p)
+                                }
+                            }
+                            if show_q_side {
+                                maple_queue_sidebar(mut v, s, p)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Bottom Player Bar ALWAYS docked cleanly at the bottom (seamless left/right click-to-expand, no white hover box!)
+            maple_bottom_player_bar(mut v, s, p)
+        }
+
+        match s.overlay {
+            .None | .FullPlayer => {}
+            .AccountModal => account_signin_modal(mut v, s, p)
+            .SleepTimerSheet => sleep_timer_overlay(mut v, s, p)
+            .AudioEffectsSheet => audio_effects_overlay(mut v, s, p)
+            .AddToPlaylistSheet => add_to_playlist_overlay(mut v, s, p)
+        }
+
+        if !s.toast_text.is_empty() {
+            let toast_wrap = v.style(ui.Style { pad: ui.Insets.all(20.0) })
+            let toast_st = v.style(ui.Style {
+                bg: .Some(p.pill_active_bg)
+                color: .Some(p.pill_active_fg)
+                font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+                radius: 14.0
+                corners: .Capsule
+                pad: ui.Insets.xy(16.0, 8.0)
+            })
+            v.col("toast_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, style: toast_wrap }) { mut v =>
+                v.button_styled("toast", s.toast_text, toast_st, Msg.DismissToast)
+            }
+        }
+    }
+}
+
+/// Optional demo harness (`--demo home|lyrics|upnext|library|signin`) for headless D3D12 visual QA.
+priv fn apply_demo_mode_if_requested(mut s: AppState) needs { std.sys.Env } {
+    let args = std.os.args()
+    let mode = ""
+    for i in 0..args.len() {
+        if args[i] == "--demo" && i + 1 < args.len() { mode = args[i + 1].clone() }
+    }
+    if mode.is_empty() { return }
+
+    s.account = AccountInfo { signed_in: true, name: "Alex", handle: "@alex" }
+    let w1 = Song { id: "whip1", title: "Whiplash", artist: "Crankdat, SOFI", album: "Whiplash", duration_sec: 195 }
+    let q1 = Song { id: "q1", title: "Juices (feat. Dubloadz)", artist: "Virtual Riot", duration_sec: 210 }
+    let q2 = Song { id: "q2", title: "Boarding Party", artist: "Space Wizard", duration_sec: 205 }
+    let q3 = Song { id: "q3", title: "Resist", artist: "Ace Aura, Subtronics", duration_sec: 224 }
+    let q4 = Song { id: "q4", title: "MALFUNCTION", artist: "HOL!, Eptic", duration_sec: 198 }
+    let q5 = Song { id: "q5", title: "Elevator", artist: "Eliminate", duration_sec: 215 }
+    let q6 = Song { id: "q6", title: "Square World", artist: "Izzy Vadim", duration_sec: 188 }
+    let q7 = Song { id: "q7", title: "Brain Squeak", artist: "Subtronics", duration_sec: 230 }
+    let q8 = Song { id: "q8", title: "Wake up (feat. Jessi Mason)", artist: "Grant", duration_sec: 212 }
+    let q9 = Song { id: "q9", title: "Open Blinds", artist: "DROELOE", duration_sec: 201 }
+    let q10 = Song { id: "q10", title: "Faraway", artist: "Khai Dreams", duration_sec: 184 }
+    let q11 = Song { id: "q11", title: "The Feeling, Pt. 2", artist: "Summers Sons", duration_sec: 192 }
+    let q12 = Song { id: "q12", title: "Heat Check", artist: "riddo.", duration_sec: 176 }
+    let q13 = Song { id: "q13", title: "Soil", artist: "System Of A Down", duration_sec: 205 }
+    let q14 = Song { id: "q14", title: "Let's Get Lost", artist: "Chet Baker", duration_sec: 223 }
+    let q15 = Song { id: "q15", title: "Introvert", artist: "brakence", duration_sec: 244 }
+
+    s.home_loading = false
+    s.home_sections = [
+        HomeSection {
+            title: "Quick picks"
+            items: [
+                .Track { song: q8.clone() }, .Track { song: q9.clone() }, .Track { song: q10.clone() }, .Track { song: q11.clone() },
+                .Track { song: q12.clone() }, .Track { song: q13.clone() }, .Track { song: q14.clone() }, .Track { song: q15.clone() },
+                .Track { song: q3.clone() }, .Track { song: q4.clone() }, .Track { song: q5.clone() }, .Track { song: q6.clone() },
+                .Track { song: q7.clone() }, .Track { song: q1.clone() }, .Track { song: q2.clone() }, .Track { song: w1.clone() },
+            ]
+        },
+        HomeSection {
+            title: "Forgotten favorites"
+            items: [
+                .Track { song: Song { id: "f1", title: "Más Y Más", artist: "Jeja, Cartoon" } },
+                .Track { song: Song { id: "f2", title: "System Link", artist: "Cynthoni" } },
+                .Track { song: Song { id: "f3", title: "Movies", artist: "Drinks On Me" } },
+                .Track { song: Song { id: "f4", title: "Beneath the Mask", artist: "Lyn" } },
+                .Track { song: Song { id: "f5", title: "hypnagogia", artist: "brakence" } },
+                .Track { song: Song { id: "f6", title: "valley of horror", artist: "Bad Computer" } },
+            ]
+        },
+    ]
+    s.cloud.playlists = [
+        PlaylistSummary { id: "p1", title: "Good Vibe House", author: "Alex", song_count: "10 songs" },
+        PlaylistSummary { id: "p2", title: "Vibe Electronic", author: "Alex", song_count: "24 songs" },
+        PlaylistSummary { id: "p3", title: "EDM", author: "Alex", song_count: "175 songs" },
+        PlaylistSummary { id: "p4", title: "indie rock*", author: "Alex", song_count: "62 songs" },
+        PlaylistSummary { id: "p5", title: "Chill DnB", author: "Alex", song_count: "31 songs" },
+        PlaylistSummary { id: "p6", title: "LoFi to Sleep With", author: "Alex", song_count: "48 songs" },
+        PlaylistSummary { id: "p7", title: "hardstyle", author: "Alex", song_count: "18 songs" },
+        PlaylistSummary { id: "p8", title: "Late Night Vibes", author: "Alex", song_count: "42 songs" },
+        PlaylistSummary { id: "p9", title: "Persona OST Vocals", author: "Alex", song_count: "29 songs" },
+        PlaylistSummary { id: "p10", title: "Chet Baker Sings", author: "Alex", song_count: "14 songs" },
+    ]
+    s.queue = [q1, q2, w1.clone(), q3, q4, q5, q6, q7]
+    s.queue_index = 2
+    s.playing_context = "Lullaby radio"
+    s.current_song = .Some(w1)
+    s.audio_state = .Playing
+    s.position_ms = 104_000
+    s.duration_ms = 195_000
+    s.active_seed = RgbSeed { r: 212u8, g: 146u8, b: 64u8 }
+    s.ambient_bg_dirty = true
+
+    s.lyrics = LyricsDoc {
+        song_id: "whip1"
+        synced: true
+        has_word_sync: true
+        source: "LRCLIB (Word-Sync)"
+        lines: [
+            LyricLine { time_ms: 88_000, end_ms: 93_000, text: "♪  ♪  ♪", is_instrumental: true },
+            LyricLine { time_ms: 95_000, end_ms: 99_500, text: "Walk right in, make your head turn fast" },
+            LyricLine {
+                time_ms: 99_830
+                end_ms: 111_000
+                text: "Snap your neck, I'll give you whiplash"
+                words: [
+                    LyricWord { text: "Snap ", start_ms: 105_000, end_ms: 105_800 },
+                    LyricWord { text: "your ", start_ms: 105_900, end_ms: 106_600 },
+                    LyricWord { text: "neck, ", start_ms: 106_700, end_ms: 107_600 },
+                    LyricWord { text: "I'll ", start_ms: 107_800, end_ms: 108_600 },
+                    LyricWord { text: "give ", start_ms: 108_650, end_ms: 109_550 },
+                    LyricWord { text: "you ", start_ms: 109_650, end_ms: 110_200 },
+                    LyricWord { text: "whiplash", start_ms: 110_300, end_ms: 111_000 },
+                ]
+            },
+            LyricLine { time_ms: 111_160, end_ms: 112_500, text: "Uh, turn me up real quick" },
+            LyricLine { time_ms: 112_700, end_ms: 114_420, text: "Eyes on me, no one else this sick" },
+            LyricLine { time_ms: 114_570, end_ms: 116_250, text: "Walk right in, make your head turn fast" },
+            LyricLine { time_ms: 116_380, end_ms: 121_400, text: "Snap your neck, I'll give you whiplash" },
+            LyricLine { time_ms: 121_600, end_ms: 124_200, text: "Feel the bass drop right through the floor" },
+            LyricLine { time_ms: 124_400, end_ms: 127_500, text: "Hands up high, yeah we want some more" },
+            LyricLine { time_ms: 127_800, end_ms: 131_000, text: "Lights flash bright while the speakers roar" },
+            LyricLine { time_ms: 131_200, end_ms: 135_000, text: "Snap your neck, I'll give you whiplash" },
+            LyricLine { time_ms: 135_500, end_ms: 139_000, text: "Turn it loud till the walls shake down" },
+            LyricLine { time_ms: 139_200, end_ms: 143_000, text: "Every crowd in the whole wide town" },
+        ]
+    }
+
+    if mode == "lyrics" {
+        s.overlay = .FullPlayer
+        s.now_playing_tab = .Lyrics
+    } else if mode == "upnext" {
+        s.overlay = .FullPlayer
+        s.now_playing_tab = .UpNext
+    } else if mode == "library" {
+        s.screen = .Library
+        s.library_tab = .Playlists
+    } else if mode == "signin" {
+        s.account = AccountInfo {}
+        s.overlay = .AccountModal
+    } else if mode == "discord" {
+        s.screen = .Settings
+        s.settings_tab = .Discord
+        s.discord_connected = true
+    } else if mode == "settings" {
+        s.screen = .Settings
+        s.settings_tab = .Playback
+    }
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, ui.WindowHost, AudioNative, DiscordNative, WindowNative } {
+        audio_init()
+        defer audio_shutdown()
+        discord_init()
+        defer discord_shutdown()
+
+        let data_dir = app_data_root()
+        let downloads_dir = std.path.join(data_dir, "downloads")
+        let art_cache_dir = std.path.join(std.path.join(data_dir, "cache"), "art")
+        let auth_profile_dir = std.path.join(data_dir, "auth_profile")
+        let db_path = std.path.join(data_dir, "innertune.db")
+        let _ = try { std.sys.Fs.make_dir_all(data_dir)?; () } catch { _ => () }
+        let _ = try { std.sys.Fs.make_dir_all(downloads_dir)?; () } catch { _ => () }
+        let _ = try { std.sys.Fs.make_dir_all(art_cache_dir)?; () } catch { _ => () }
+        let _ = try { std.sys.Fs.make_dir_all(auth_profile_dir)?; () } catch { _ => () }
+
+        // Resolve google_signin.py relative to working directory or executable folder
+        let script_path = "scripts\\google_signin.py"
+        if !(std.sys.Fs.exists(script_path) catch { _ => false }) {
+            let args0 = std.os.args()
+            if !args0.is_empty() {
+                let exe_dir = std.path.parent(args0[0]) catch { _ => "." }
+                let next_to_exe = std.path.join(std.path.join(exe_dir, "scripts"), "google_signin.py")
+                if (std.sys.Fs.exists(next_to_exe) catch { _ => false }) {
+                    script_path = next_to_exe
+                }
+            }
+        }
+
+        let open_db = try {
+            provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+                db_init_schema()?
+                run_app_with_db(data_dir, db_path, downloads_dir, art_cache_dir, auth_profile_dir, script_path)
+            }
+        } catch { _ => 1u8 }
+        open_db
+    }
+}
+
+priv fn run_app_with_db(
+    data_dir: str,
+    db_path: str,
+    downloads_dir: str,
+    art_cache_dir: str,
+    auth_profile_dir: str,
+    signin_script_path: str,
+) -> u8 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks, sql.Db, ui.WindowHost, AudioNative, DiscordNative, WindowNative } {
+    let state = AppState {
+        data_dir: data_dir.clone()
+        db_path: db_path.clone()
+        downloads_dir: downloads_dir.clone()
+        art_cache_dir: art_cache_dir.clone()
+        auth_profile_dir: auth_profile_dir.clone()
+        signin_script_path: signin_script_path.clone()
+    }
+    state.settings = db_load_settings() catch { _ => AppSettings {} }
+    state.screen = state.settings.startup_screen
+    state.show_lyrics_translation = state.settings.auto_translate_lyrics
+    if state.settings.local_music_dir.is_empty() {
+        state.settings.local_music_dir = default_music_dir()
+    }
+    refresh_db_views(mut state)
+    audio_set_volume(state.settings.volume)
+    apply_demo_mode_if_requested(mut state)
+
+    let jobs_ch = std.sync.Channel.new<WorkerJob>(0)
+    let jobs_tx = jobs_ch.sink()
+    let art_ch = std.sync.Channel.new<ArtJob>(0)
+    let art_tx = art_ch.sink()
+    let events_ch = std.sync.Channel.new<WorkerEvent>(0)
+    let events_tx = events_ch.sink()
+
+    // INSTANT-BOOT FAST PATH: Hydrate Account, Pinned Playlists, and Home Feed directly from SQLite cache (< 5ms!)
+    // so Frame 1 already shows your personalized Home screen & immediately reads `.t128` covers in parallel!
+    let is_demo = !state.home_loading
+    if !is_demo {
+        let cached_acc = deserialize_account_cache(db_load_cache("account") catch { _ => "" })
+        if cached_acc.signed_in && !state.settings.cookie.is_empty() {
+            if !cached_acc.avatar_url.is_empty() {
+                request_art_if_needed(mut state, cached_acc.avatar_url, art_tx)
+            }
+            state.account = move cached_acc
+        }
+        let cached_pls = deserialize_playlists_cache(db_load_cache("cloud_playlists") catch { _ => "" })
+        if !cached_pls.is_empty() && !state.settings.cookie.is_empty() {
+            let vis_pl = std.num.min<u64>(cached_pls.len(), 8)
+            for i in 0..vis_pl {
+                request_art_if_needed(mut state, cached_pls[i].thumbnail_url, art_tx)
+            }
+            state.cloud.playlists = move cached_pls
+        }
+        let cached_home = deserialize_home_cache(db_load_cache("home_sections") catch { _ => "" })
+        if !cached_home.is_empty() {
+            prefetch_sections_art(mut state, cached_home.view_of(), art_tx)
+            state.home_sections = move cached_home
+            state.home_loading = false
+        }
+
+        // Refresh live data silently in the background (never blocks Frame 1 or artwork!)
+        let _ = jobs_tx.try_send(WorkerJob.LoadHome { cookie: state.settings.cookie.clone(), mood_params: "" })
+        if !state.settings.cookie.is_empty() {
+            let _ = jobs_tx.try_send(WorkerJob.FetchAccount { cookie: state.settings.cookie.clone() })
+            let _ = jobs_tx.try_send(WorkerJob.LoadCloudLibrary { cookie: state.settings.cookie.clone() })
+        }
+    }
+
+    let exit_code: u8 = 0u8
+    let art_dir_1 = state.art_cache_dir.clone()
+    let art_dir_2 = state.art_cache_dir.clone()
+    let art_dir_3 = state.art_cache_dir.clone()
+    let art_dir_4 = state.art_cache_dir.clone()
+    scope {
+        // 1 dedicated API/Audio worker + 4 parallel Artwork workers (instant cover pop-in!)
+        let worker = fork { worker_loop(jobs_ch, events_tx) }
+        let art_w1 = fork { art_worker_loop(art_ch, events_tx, art_dir_1) }
+        let art_w2 = fork { art_worker_loop(art_ch, events_tx, art_dir_2) }
+        let art_w3 = fork { art_worker_loop(art_ch, events_tx, art_dir_3) }
+        let art_w4 = fork { art_worker_loop(art_ch, events_tx, art_dir_4) }
+
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let opened = false
+        let clean = true
+        defer { if !clean { r.abort_turn() } }
+
+        while !r.should_exit() {
+            clean = false
+            // CRITICAL: Only drain decoded artwork & upload GPU textures AFTER the D3D12 window is open!
+            // Previously, draining on Turn 0 before `reconcile_windows()` silently dropped the first 4 fast-cached covers!
+            if opened {
+                if drain_worker_events(mut state, events_ch, jobs_tx, art_tx, mut r) {
+                    r.invalidate(ui.app.MAIN)
+                }
+            }
+            if r.window(ui.app.MAIN) is .Some(info) {
+                if info.w > 100.0 && info.h > 100.0 {
+                    state.win_w = info.w
+                    state.win_h = info.h
+                }
+            }
+
+            // Poll Mouse 4 / Mouse 5 (`XBUTTON1` / `XBUTTON2`) hardware back & forward navigation!
+            let nav_dir = win_poll_nav()
+            if nav_dir < 0i32 {
+                navigate_back(mut state)
+                r.invalidate(ui.app.MAIN)
+            } else if nav_dir > 0i32 {
+                navigate_forward(mut state)
+                r.invalidate(ui.app.MAIN)
+            }
+
+            let win_title = match state.current_song {
+                .Some(cs) => "${cs.title} — ${cs.artist} · Euphony"
+                .None => "Euphony"
+            }
+            r.sh.clear()
+            r.sh.window(ui.app.MAIN, win_title, 1360.0, 820.0)
+            // Adaptive tick: 33ms for live syllable lyrics, 60ms while playing, 140ms when idle (cuts idle CPU/RAM wakeups!)
+            let tick_ms: i64 = if state.overlay == .FullPlayer && state.now_playing_tab == .Lyrics && state.audio_state == .Playing {
+                33i64
+            } else if state.audio_state == .Playing || state.audio_state == .Buffering {
+                60i64
+            } else {
+                140i64
+            }
+            r.sh.every("tick", std.time.millis(tick_ms), Msg.Tick)
+            r.reconcile_windows()
+
+            if !opened {
+                if !r.is_open(ui.app.MAIN) {
+                    clean = true
+                    exit_code = 2u8
+                    break
+                }
+                opened = true
+                // Immediately upload any fast-cached covers ready before Frame 0 draws!
+                let _ = drain_worker_events(mut state, events_ch, jobs_tx, art_tx, mut r)
+            }
+            if !state.frameless_applied {
+                state.frameless_applied = win_apply_frameless()
+            }
+            win_set_ambient(state.overlay == .FullPlayer)
+            state.win_maximized = win_is_maximized()
+
+            let pump = r.begin_pre_shell()
+            loop {
+                match move pump {
+                    .Done => {
+                        if r.is_post_route() { break }
+                        if r.check_quit_after_step() { clean = true; break }
+                        let qp = r.maybe_queue_quit()
+                        if !(qp is .Done) {
+                            pump = move qp
+                            continue
+                        }
+                        r.reconcile_wakes()
+                        r.begin_post_route()
+                        pump = r.poll_and_begin_route()
+                    }
+                    .Draw { slot } => {
+                        let leased = r.take_slot(slot)
+                        if move leased is .Some(lw) {
+                            defer r.restore_slot(slot, move lw)
+                            draw_app(state, mut lw.session.scene.draft)
+                        }
+                        pump = r.after_draw()
+                    }
+                    .On { slot, msg } => {
+                        let sink = r.begin_on_any(slot)
+                        handle_msg(mut state, move msg, mut sink, jobs_tx, art_tx)
+                        pump = r.end_on_any(slot, move sink)
+                    }
+                    .ShellChange { .. } => {
+                        pump = .Done
+                    }
+                }
+            }
+            clean = true
+            if r.check_quit_after_step() { break }
+        }
+
+        audio_stop()
+        let _ = jobs_tx.try_send(WorkerJob.Shutdown)
+        let _ = art_tx.try_send(ArtJob.Shutdown)
+        let _ = art_tx.try_send(ArtJob.Shutdown)
+        let _ = art_tx.try_send(ArtJob.Shutdown)
+        let _ = art_tx.try_send(ArtJob.Shutdown)
+        std.tasks.Task.join_ok(move worker)
+        std.tasks.Task.join_ok(move art_w1)
+        std.tasks.Task.join_ok(move art_w2)
+        std.tasks.Task.join_ok(move art_w3)
+        std.tasks.Task.join_ok(move art_w4)
+    }
+    std.sync.Sink.release(move jobs_tx)
+    std.sync.Channel.release(move jobs_ch)
+    std.sync.Sink.release(move art_tx)
+    std.sync.Channel.release(move art_ch)
+    std.sync.Sink.release(move events_tx)
+    std.sync.Channel.release(move events_ch)
+    exit_code
+}

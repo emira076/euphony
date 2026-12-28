@@ -1,0 +1,1236 @@
+namespace innertune
+
+/// Truncates long text gracefully for Maple's clean single-line dense cards and rows.
+pub fn trunc_text(s: str, max_chars: u64) -> str {
+    let count: u64 = 0
+    let byte_end: u64 = 0
+    let idx: u64 = 0
+    while idx < s.len() {
+        let dec = std.text.decode_char(s, idx)
+        if count >= max_chars {
+            return "${s[0..byte_end]}..."
+        }
+        count += 1
+        idx += dec.len
+        byte_end = idx
+    }
+    s.clone()
+}
+
+pub fn art_tile_with_id(
+    mut v: ui.View<Msg>,
+    key: str,
+    img_id: ui.ImageId,
+    fallback_label: str,
+    size: f32,
+    radius: f32,
+    circle: bool,
+) {
+    let corners: ui.CornerShape = if circle { .Circle } else { .Rounded }
+    let eff_r = if circle { size * 0.5 } else { radius }
+    if !ui.ImageId.is_none(img_id) {
+        let clip_st = v.style(ui.Style { radius: eff_r, corners, clip_children: true })
+        v.col(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: clip_st }) { mut v =>
+            v.image("img", ui.Size { w: size, h: size }, img_id)
+        }
+    } else {
+        let bg = art_placeholder_color(fallback_label)
+        let box_st = v.style(ui.Style { bg: .Some(bg), radius: eff_r, corners })
+        v.col(key, ui.Box {
+            w: .Fixed { pt: size }
+            h: .Fixed { pt: size }
+            align: .Center
+            justify: .Center
+            style: box_st
+        }) { mut v =>
+            let glyph_sz = std.num.clamp<f32>(size * 0.42, 16.0, 56.0)
+            icon_music_note(mut v, "ph", glyph_sz, ui.Color.srgb(255u8, 255u8, 255u8, 0.78))
+        }
+    }
+}
+
+pub fn art_tile(
+    mut v: ui.View<Msg>,
+    key: str,
+    s: AppState,
+    url: str,
+    fallback_label: str,
+    size: f32,
+    radius: f32,
+    circle: bool,
+) {
+    art_tile_with_id(mut v, key, art_id_for(s, url), fallback_label, size, radius, circle)
+}
+
+/// Sleek integrated Windows 11 / Maple window controls (`—`, `□`, `×`) rendered inside the custom borderless top bar.
+priv fn maple_window_controls(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
+    let win_btn = v.style(ui.Style {
+        radius: 7.0
+        pad: ui.Insets.xy(9.0, 6.0)
+        hover_bg: .Some(p.hover)
+        pressed_bg: .Some(p.pressed)
+    })
+    let close_btn = v.style(ui.Style {
+        radius: 7.0
+        pad: ui.Insets.xy(9.0, 6.0)
+        hover_bg: .Some(ui.Color.srgb(220u8, 56u8, 66u8, 0.92))
+        pressed_bg: .Some(ui.Color.srgb(190u8, 42u8, 52u8, 1.0))
+    })
+    let sep_st = v.style(ui.Style {
+        bg: .Some(p.border.with_alpha(0.75))
+    })
+    v.row("win_ctrls", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+        v.rect("sep", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 16.0 }, style: sep_st })
+        v.spacer("sp", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
+        v.col("w_min", ui.Box { w: .Hug, h: .Hug, style: win_btn }) { mut v =>
+            v.on_click(Msg.WindowMinimize)
+            icon_win_min(mut v, "ic", 15.0, p.text_secondary)
+        }
+        v.col("w_max", ui.Box { w: .Hug, h: .Hug, style: win_btn }) { mut v =>
+            v.on_click(Msg.WindowToggleMaximize)
+            icon_win_max(mut v, "ic", 15.0, p.text_secondary, s.win_maximized)
+        }
+        v.col("w_cls", ui.Box { w: .Hug, h: .Hug, style: close_btn }) { mut v =>
+            v.on_click(Msg.WindowClose)
+            icon_win_close(mut v, "ic", 15.0, p.text_secondary)
+        }
+    }
+}
+
+/// Maple top navigation bar (frameless borderless chrome — exact match to Maple Screenshots 1 & 4!):
+/// Left: < > arrows | Center: Search pill + Ctrl K | Right: Account, Queue toggle, Settings, and native-feeling — □ × controls.
+pub fn maple_top_bar(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.bg)
+        pad: ui.Insets.xy(14.0, 8.0)
+    })
+    let nav_btn = v.style(ui.Style {
+        radius: 9.0
+        pad: ui.Insets.all(6.0)
+        hover_bg: .Some(p.hover)
+        pressed_bg: .Some(p.pressed)
+    })
+    let search_pill = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 10.0
+        pad: ui.Insets.xy(12.0, 4.0)
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        color: .Some(p.text)
+        font: ui.Font.sized(13.5, ui.FACE_REGULAR)
+        pad: ui.Insets.xy(4.0, 2.0)
+    })
+    let kbd_st = v.style(ui.Style {
+        bg: .Some(p.surface_container)
+        border_w: 1.0
+        border: .Some(p.border)
+        color: .Some(p.text_muted)
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 2.0)
+    })
+    let acct_pill = v.style(ui.Style {
+        bg: .Some(if s.account.signed_in { p.surface_container } else { p.primary })
+        hover_bg: .Some(if s.account.signed_in { p.surface_elevated } else { p.primary.with_alpha(0.88) })
+        color: .Some(if s.account.signed_in { p.text } else { p.on_primary })
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+        radius: 16.0
+        corners: .Capsule
+        pad: ui.Insets.xy(12.0, 5.0)
+    })
+
+    v.row("top_bar", ui.Box { w: .Fill, h: .Fixed { pt: 52.0 }, gap: 12.0, align: .Center, style: bar_st }) { mut v =>
+        // Back / Forward buttons (larger, crisp icons)
+        v.row("hist_nav", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.col("b_back", ui.Box { w: .Hug, h: .Hug, style: nav_btn }) { mut v =>
+                v.on_click(Msg.GoBack)
+                icon_chevron_left(mut v, "ic", 19.0, if s.nav_stack.is_empty() { p.text_muted } else { p.text_secondary })
+            }
+            v.col("b_fwd", ui.Box { w: .Hug, h: .Hug, style: nav_btn }) { mut v =>
+                v.on_click(Msg.GoForward)
+                icon_chevron_right(mut v, "ic", 19.0, if s.fwd_stack.is_empty() { p.text_muted } else { p.text_secondary })
+            }
+        }
+
+        v.space()
+
+        // Centered sleek Maple search bar with [Ctrl] [K] badge
+        let sw = std.num.clamp<f32>(s.win_w * 0.36, 260.0, 460.0)
+        v.row("search_pill", ui.Box { w: .Fixed { pt: sw }, h: .Fixed { pt: 36.0 }, gap: 8.0, align: .Center, style: search_pill }) { mut v =>
+            icon_search(mut v, "si", 17.0, p.text_muted)
+            v.field(
+                "search_field",
+                "Search songs, albums, artists",
+                s.search_query,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: field_st },
+                |move txt| { Msg.SearchInputChanged { text: move txt } },
+            )
+            if s.search_query.is_empty() {
+                v.text("k1", "Ctrl", kbd_st)
+                v.text("k2", "K", kbd_st)
+            } else {
+                let go_st = v.style(ui.Style {
+                    bg: .Some(p.pill_active_bg)
+                    color: .Some(p.pill_active_fg)
+                    font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD)
+                    radius: 5.0
+                    pad: ui.Insets.xy(9.0, 3.0)
+                })
+                v.button_styled("go", "Go", go_st, Msg.SearchSubmit)
+            }
+        }
+
+        v.space()
+
+        // Right controls: Google Account Sign-In / Avatar, Queue Panel Toggle, Settings
+        v.row("right_top", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            if s.account.signed_in {
+                v.row("acct_btn", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center, style: acct_pill }) { mut v =>
+                    v.on_click(Msg.OpenOverlay { overlay: .AccountModal })
+                    if !s.account.avatar_url.is_empty() {
+                        art_tile(mut v, "av", s, s.account.avatar_url, s.account.name, 24.0, 12.0, true)
+                    } else {
+                        icon_user(mut v, "ui", 18.0, p.text)
+                    }
+                    let nm_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(p.text) })
+                    v.text("an", trunc_text(s.account.name, 14), nm_st)
+                }
+            } else {
+                let lbl = if s.signing_in { "Signing in..." } else { "Sign in" }
+                v.button_styled("signin_btn", lbl, acct_pill, Msg.OpenOverlay { overlay: .AccountModal })
+            }
+            v.col("q_tog", ui.Box { w: .Hug, h: .Hug, style: nav_btn }) { mut v =>
+                v.on_click(Msg.ToggleQueueSidebar)
+                icon_sidebar_toggle(mut v, "ic", 20.0, if s.settings.show_queue_sidebar { p.text } else { p.text_muted })
+            }
+            v.col("set_btn", ui.Box { w: .Hug, h: .Hug, style: nav_btn }) { mut v =>
+                v.on_click(Msg.Navigate { screen: .Settings })
+                icon_settings(mut v, "ic", 20.0, if s.screen == .Settings { p.text } else { p.text_muted })
+            }
+            maple_window_controls(mut v, s, p)
+        }
+    }
+}
+
+priv fn maple_nav_item(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    collapsed: bool,
+    p: MaterialPalette,
+    target: Screen,
+    icon_kind: u8,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(if active { p.surface_container } else { ui.Color.clear() })
+        hover_bg: .Some(if active { p.surface_container } else { p.hover })
+        pressed_bg: .Some(p.pressed)
+        radius: 9.0
+        pad: if collapsed { ui.Insets.all(10.0) } else { ui.Insets.xy(12.0, 9.0) }
+    })
+    let ink = if active { p.text } else { p.text_secondary }
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(14.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+        color: .Some(ink)
+    })
+    v.row(key, ui.Box {
+        w: if collapsed { .Hug } else { .Fill }
+        h: .Hug
+        gap: 12.0
+        align: .Center
+        justify: if collapsed { .Center } else { .Start }
+        style: st
+    }) { mut v =>
+        v.on_click(Msg.Navigate { screen: target })
+        match icon_kind {
+            0u8 => icon_home(mut v, "ic", 20.0, ink)
+            1u8 => icon_explore(mut v, "ic", 20.0, ink)
+            2u8 => icon_library(mut v, "ic", 20.0, ink)
+            3u8 => icon_computer(mut v, "ic", 20.0, ink)
+            _ => icon_history(mut v, "ic", 20.0, ink)
+        }
+        if !collapsed {
+            v.text("l", label, txt_st)
+        }
+    }
+}
+
+/// Left Sidebar (pronounced 20pt icons, wider 212pt expanded / 62pt collapsed rail).
+pub fn maple_sidebar(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette, collapsed: bool) {
+    let rail_st = v.style(ui.Style {
+        bg: .Some(if collapsed { ui.Color.clear() } else { p.nav_bg })
+        pad: if collapsed { ui.Insets.xy(8.0, 12.0) } else { ui.Insets.xy(12.0, 10.0) }
+    })
+    let pin_hdr = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        color: .Some(p.text_muted)
+        pad: ui.Insets.xy(10.0, 8.0)
+    })
+    let pin_item_st = v.style(ui.Style {
+        hover_bg: .Some(p.hover)
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let pin_t = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.text_secondary) })
+
+    let w_pt: f32 = if collapsed { 62.0 } else { 212.0 }
+    v.col("sidebar", ui.Box {
+        w: .Fixed { pt: w_pt }
+        h: .Fill
+        gap: 4.0
+        align: if collapsed { .Center } else { .Start }
+        style: rail_st
+    }) { mut v =>
+        maple_nav_item(mut v, "n_home", "Home", s.screen == .Home && s.overlay != .FullPlayer, collapsed, p, .Home, 0u8)
+        maple_nav_item(mut v, "n_exp", "Explore", s.screen == .Explore, collapsed, p, .Explore, 1u8)
+        maple_nav_item(mut v, "n_lib", "Library", s.screen == .Library, collapsed, p, .Library, 2u8)
+        maple_nav_item(mut v, "n_loc", "On this computer", s.screen == .LocalFiles, collapsed, p, .LocalFiles, 3u8)
+        maple_nav_item(mut v, "n_his", "History", s.screen == .History, collapsed, p, .History, 4u8)
+
+        if collapsed {
+            v.spacer("sp_c", .Fill, .Fixed { pt: 12.0 })
+            let pin_btn = v.style(ui.Style { radius: 9.0, pad: ui.Insets.all(10.0), hover_bg: .Some(p.hover) })
+            v.col("c_pin", ui.Box { w: .Hug, h: .Hug, style: pin_btn }) { mut v =>
+                v.on_click(Msg.Navigate { screen: .Library })
+                icon_pin(mut v, "ic", 19.0, p.text_muted)
+            }
+        } else {
+            v.spacer("sp_p", .Fill, .Fixed { pt: 10.0 })
+            v.text("pin_h", ">  Pinned", pin_hdr)
+            let shown: u64 = 0
+            for pl in s.cloud.playlists {
+                if shown >= 5 { break }
+                v.row("cp_${shown}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: pin_item_st }) { mut v =>
+                    v.on_click(Msg.OpenPlaylist { id: pl.id.clone(), is_local: false })
+                    art_tile(mut v, "a", s, pl.thumbnail_url, pl.title, 26.0, 5.0, false)
+                    v.text("t", trunc_text(pl.title, 18), pin_t)
+                }
+                shown += 1
+            }
+            for pl in s.playlists {
+                if shown >= 6 { break }
+                v.row("lp_${shown}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: pin_item_st }) { mut v =>
+                    v.on_click(Msg.OpenPlaylist { id: pl.id.clone(), is_local: true })
+                    icon_playlist(mut v, "a", 18.0, p.text_muted)
+                    v.text("t", trunc_text(pl.title, 18), pin_t)
+                }
+                shown += 1
+            }
+        }
+    }
+}
+
+/// Docked Right Queue Sidebar (wider 296pt with larger 40pt covers and pronounced icons).
+pub fn maple_queue_sidebar(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
+    let panel_st = v.style(ui.Style {
+        bg: .Some(p.nav_bg)
+        border_w: 1.0
+        border: .Some(p.border.with_alpha(0.55))
+        pad: ui.Insets.xy(14.0, 12.0)
+    })
+    let hdr_t = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(p.text_secondary) })
+    let act_btn = v.style(ui.Style {
+        color: .Some(p.text_muted)
+        hover_color: .Some(p.text)
+        hover_bg: .Some(p.hover)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        radius: 6.0
+        pad: ui.Insets.xy(7.0, 4.0)
+    })
+    let sec_lbl = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        color: .Some(p.text_muted)
+        pad: ui.Insets { left: 4.0, top: 8.0, right: 4.0, bottom: 4.0, specified: true }
+    })
+
+    v.col("queue_sidebar", ui.Box { w: .Fixed { pt: 296.0 }, h: .Fill, gap: 6.0, style: panel_st }) { mut v =>
+        v.row("qh", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+            v.text("t", "Queue", hdr_t)
+            v.space()
+            let r_btn = v.style(ui.Style { radius: 6.0, pad: ui.Insets.all(5.0), hover_bg: .Some(p.hover) })
+            v.col("rad", ui.Box { w: .Hug, h: .Hug, style: r_btn }) { mut v =>
+                v.on_click(Msg.StartRadioFromCurrent)
+                icon_radio(mut v, "ic", 18.0, p.text_secondary)
+            }
+            v.button_styled("rst", "Reset", act_btn, Msg.ResetQueue)
+            v.button_styled("clr", "Clear", act_btn, Msg.ClearQueue)
+        }
+
+        v.scroll("q_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+            if s.queue.is_empty() {
+                v.text("empty", "Queue is empty", sec_lbl)
+            } else {
+                // Past tracks (dimmed, just like Maple Screenshots 1 & 2)
+                let start_prev: u64 = if s.queue_index > 4 { s.queue_index - 4 } else { 0 }
+                for i in start_prev..s.queue_index {
+                    queue_compact_row(mut v, "qp_${i}", s, p, s.queue[i], i, false, true)
+                }
+
+                // Now playing header + highlighted row
+                if s.queue_index < s.queue.len() {
+                    v.text("np_lbl", "Now playing · From ${trunc_text(s.playing_context, 20)}", sec_lbl)
+                    queue_compact_row(mut v, "qcur", s, p, s.queue[s.queue_index], s.queue_index, true, false)
+                }
+
+                // Up next tracks
+                if s.queue_index + 1 < s.queue.len() {
+                    v.text("un_lbl", "Up next", sec_lbl)
+                    let end_ix = std.num.min<u64>(s.queue.len(), s.queue_index + 24)
+                    for i in (s.queue_index + 1)..end_ix {
+                        queue_compact_row(mut v, "qn_${i}", s, p, s.queue[i], i, false, false)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn queue_compact_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    s: AppState,
+    p: MaterialPalette,
+    song: Song,
+    idx: u64,
+    is_current: bool,
+    dimmed: bool,
+) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(if is_current { p.surface_container } else { ui.Color.clear() })
+        hover_bg: .Some(p.hover)
+        radius: 7.0
+        pad: ui.Insets.xy(6.0, 5.0)
+        opacity: if dimmed { 0.48 } else { 1.0 }
+    })
+    let t_st = v.style(ui.Style {
+        font: ui.Font.sized(13.5, if is_current { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+        color: .Some(p.text)
+    })
+    let a_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(p.text_muted)
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }) { mut v =>
+        v.on_click(Msg.PlaySongFromQueue { index: idx })
+        art_tile(mut v, "a", s, song.thumbnail_url, song.title, 40.0, 6.0, false)
+        v.col("m", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            v.text("t", trunc_text(song.title, 22), t_st)
+            v.text("ar", trunc_text(song.artist, 24), a_st)
+        }
+    }
+}
+
+/// Persistent Maple Bottom Player Bar (74pt tall, larger pronounced icons, seamless click-to-expand on BOTH left & right with ZERO white hover box!).
+pub fn maple_bottom_player_bar(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.player_surface)
+    })
+    let icon_btn = v.style(ui.Style {
+        radius: 18.0
+        corners: .Circle
+        pad: ui.Insets.all(7.0)
+        hover_bg: .Some(p.hover)
+        pressed_bg: .Some(p.pressed)
+    })
+    let play_circle = v.style(ui.Style {
+        bg: .Some(p.primary)
+        hover_bg: .Some(p.primary.with_alpha(0.88))
+        radius: 22.0
+        corners: .Circle
+        pad: ui.Insets.all(11.0)
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.text_muted) })
+    let time_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_TABULAR_MONO), color: .Some(p.text_secondary) })
+
+    let ratio = if s.duration_ms > 0 {
+        std.num.clamp<f32>(s.position_ms.to_f32() / s.duration_ms.to_f32(), 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let is_playing = s.audio_state == .Playing
+
+    v.col("bottom_player", ui.Box { w: .Fill, h: .Fixed { pt: 74.0 }, style: bar_st }) { mut v =>
+        // Edge-to-edge thin scrubbable hairline progress bar along top edge (click anywhere to seek!)
+        let track_st = v.style(ui.Style { bg: .Some(p.border) })
+        let fill_st = v.style(ui.Style { bg: .Some(p.progress_fill) })
+        let fill_w = std.num.max<f32>(0.0, s.win_w * ratio)
+        v.stack("edge_prog", ui.Box { w: .Fill, h: .Fixed { pt: 6.0 } }) { mut v =>
+            v.col("edge_bar", ui.Box { w: .Fill, h: .Fixed { pt: 3.0 }, style: track_st }) { mut v =>
+                v.rect("pf", ui.Box { w: .Fixed { pt: fill_w }, h: .Fixed { pt: 3.0 }, style: fill_st })
+            }
+            v.row("seek_zones", ui.Box { w: .Fill, h: .Fixed { pt: 6.0 } }) { mut v =>
+                for zi in 0..25u64 {
+                    let target_r = (zi.to_f32() + 0.5) / 25.0
+                    v.col_ix(zi, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        v.on_click(Msg.SeekToRatio { ratio: target_r })
+                    }
+                }
+            }
+        }
+
+        let toggle_np = Msg.OpenOverlay { overlay: if s.overlay == .FullPlayer { .None } else { .FullPlayer } }
+        // Clean invisible hit zone (NO white hover highlight box!)
+        let bar_hit_st = v.style(ui.Style {
+            pad: ui.Insets.xy(4.0, 2.0)
+        })
+
+        v.row("bp_row", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 6.0) }) { mut v =>
+            // Left half: click anywhere to open/close Ambient Now Playing (no white highlight!)
+            v.row("bp_left", ui.Box { w: .Fill, h: .Fill, gap: 12.0, align: .Center, style: bar_hit_st }) { mut v =>
+                if s.current_song is .Some(song) {
+                    v.on_click(toggle_np.clone())
+                    art_tile(mut v, "a", s, song.thumbnail_url, song.title, 48.0, 7.0, false)
+                    v.col("m", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.text("t", trunc_text(song.title, 34), title_st)
+                        let sub = if song.album.is_empty() { song.artist.clone() } else { "${song.artist} • ${song.album}" }
+                        v.text("s", trunc_text(sub, 40), sub_st)
+                    }
+                } else {
+                    v.text("idle", "Select any song to start playing", sub_st)
+                }
+            }
+
+            // Center: Shuffle, Prev, Warm Circular Play/Pause, Next, Repeat, Like (bigger pronounced icons!)
+            v.row("bp_center", ui.Box { w: .Hug, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+                v.col("shuf", ui.Box { w: .Hug, h: .Hug, style: icon_btn }) { mut v =>
+                    v.on_click(Msg.ToggleShuffle)
+                    icon_shuffle(mut v, "ic", 18.0, if s.shuffle_on { p.primary } else { p.text_secondary })
+                }
+                v.col("prev", ui.Box { w: .Hug, h: .Hug, style: icon_btn }) { mut v =>
+                    v.on_click(Msg.PrevTrack)
+                    icon_prev(mut v, "ic", 20.0, p.text)
+                }
+                v.col("play", ui.Box { w: .Hug, h: .Hug, style: play_circle }) { mut v =>
+                    v.on_click(Msg.TogglePlayPause)
+                    if is_playing {
+                        icon_pause(mut v, "ic", 21.0, p.on_primary)
+                    } else {
+                        icon_play(mut v, "ic", 21.0, p.on_primary)
+                    }
+                }
+                v.col("next", ui.Box { w: .Hug, h: .Hug, style: icon_btn }) { mut v =>
+                    v.on_click(Msg.NextTrack)
+                    icon_next(mut v, "ic", 20.0, p.text)
+                }
+                v.col("rep", ui.Box { w: .Hug, h: .Hug, style: icon_btn }) { mut v =>
+                    v.on_click(Msg.CycleRepeat)
+                    icon_repeat(mut v, "ic", 18.0, if s.repeat_mode == .Off { p.text_secondary } else { p.primary }, s.repeat_mode == .One)
+                }
+                if s.current_song is .Some(song) {
+                    let liked = song.liked || song_is_liked(s, song.id)
+                    v.col("lk", ui.Box { w: .Hug, h: .Hug, style: icon_btn }) { mut v =>
+                        v.on_click(Msg.ToggleLikeCurrent)
+                        icon_heart(mut v, "ic", 19.0, if liked { p.heart } else { p.text_secondary }, liked)
+                    }
+                }
+            }
+
+            // Right half: seamless clickable area on right of center controls (NO white highlight!) + bigger icons
+            v.row("bp_right", ui.Box { w: .Fill, h: .Fill, gap: 10.0, align: .Center, justify: .End }) { mut v =>
+                v.row("bp_right_hit", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, style: bar_hit_st }) { mut v =>
+                    if s.current_song is .Some(_) {
+                        v.on_click(toggle_np.clone())
+                        v.text("tm", "${format_ms(s.position_ms)} / ${format_ms(s.duration_ms)}", time_st)
+                    }
+                }
+                v.col("vol_ic", ui.Box { w: .Hug, h: .Hug, style: icon_btn }) { mut v =>
+                    v.on_click(Msg.ToggleMute)
+                    icon_volume(mut v, "ic", 19.0, p.text_secondary, s.muted || s.settings.volume <= 0.01)
+                }
+                ui.kit.slider(
+                    mut v,
+                    "bp_vol",
+                    "Volume",
+                    if s.muted { 0.0 } else { s.settings.volume },
+                    ui.kit.SliderSpec { min: 0.0, max: 1.0, step: 0.02, width: 96.0 },
+                    ui_token_theme(s.settings.theme),
+                    |val| { Msg.SetVolume { vol: val } },
+                )
+                v.col("fx_btn", ui.Box { w: .Hug, h: .Hug, style: icon_btn }) { mut v =>
+                    v.on_click(Msg.OpenOverlay { overlay: .AudioEffectsSheet })
+                    icon_settings(mut v, "ic", 19.0, p.text_muted)
+                }
+                v.col("exp_btn", ui.Box { w: .Hug, h: .Hug, style: icon_btn }) { mut v =>
+                    v.on_click(toggle_np)
+                    icon_expand(mut v, "ic", 19.0, if s.overlay == .FullPlayer { p.primary } else { p.text_secondary })
+                }
+            }
+        }
+    }
+}
+
+/// Isolated, Zoomed-In Maple Ambient Now Playing Page (EXACT match to reference photo!):
+/// - Separate page (ZERO background click-through!) with Maple's Gaussian-blurred frosted mosaic backdrop
+/// - Razor-sharp 640x640 HD Album Cover (click to Pause / Unpause!) positioned zoomed-in with minimal dead space
+/// - Large bold 34pt flicker-free syllable-ramping lyrics filling 100% of the right column
+pub fn ambient_now_playing_view(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
+    let .Some(song) = s.current_song else { return }
+    let use_motion = !s.settings.reduce_motion
+    let root_st = v.style(ui.Style {
+        bg: .Some(p.player_bg)
+        fade_enter: use_motion
+        enter_dy: if use_motion { 14.0 } else { 0.0 }
+        clip_children: true
+    })
+
+    let avail_h = std.num.max<f32>(360.0, s.win_h - 74.0)
+
+    v.stack("ambient_root", ui.Box { w: .Fill, h: .Fill, style: root_st }) { mut v =>
+        // Layer 0: Maple frosted blurred mosaic + ambient bloom GPU backdrop (NO live clickable nodes behind it!)
+        if !ui.ImageId.is_none(s.ambient_bg_img) {
+            v.image("ambient_img", ui.Size { w: s.win_w, h: avail_h }, s.ambient_bg_img)
+        }
+
+        // Layer 1: Foreground header + collapsed icon rail + zoomed-in balanced split stage
+        v.col("amb_fg", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let hdr_txt = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(p.text_secondary) })
+            let hdr_btn = v.style(ui.Style { radius: 9.0, pad: ui.Insets.all(7.0), hover_bg: .Some(p.hover) })
+            v.row("amb_top", ui.Box { w: .Fill, h: .Fixed { pt: 46.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(18.0, 4.0) }) { mut v =>
+                v.text("ctx", "Playing from ${s.playing_context}", hdr_txt)
+                v.space()
+                v.col("s_b", ui.Box { w: .Hug, h: .Hug, style: hdr_btn }) { mut v =>
+                    v.on_click(Msg.FocusSearch)
+                    icon_search(mut v, "ic", 19.0, p.text_secondary)
+                }
+                v.col("a_b", ui.Box { w: .Hug, h: .Hug, style: hdr_btn }) { mut v =>
+                    v.on_click(Msg.OpenOverlay { overlay: .AccountModal })
+                    icon_user(mut v, "ic", 19.0, p.text_secondary)
+                }
+                v.col("c_b", ui.Box { w: .Hug, h: .Hug, style: hdr_btn }) { mut v =>
+                    v.on_click(Msg.CloseOverlay)
+                    icon_sidebar_toggle(mut v, "ic", 19.0, p.text_secondary)
+                }
+                maple_window_controls(mut v, s, p)
+            }
+
+            // Main Split Area: Collapsed Icon Rail + Zoomed-In Centered Stage (far less dead space!)
+            v.row("amb_body", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                maple_sidebar(mut v, s, p, true)
+
+                v.col("stage_center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.xy(20.0, 4.0) }) { mut v =>
+                    let stage_w = std.num.min<f32>(std.num.max<f32>(720.0, s.win_w - 96.0), 1320.0)
+                    let cover_sz = std.num.clamp<f32>(avail_h * 0.55, 310.0, 490.0)
+
+                    // Pick razor-sharp 640x640 HD cover when decoded, falling back smoothly to cached thumbnail
+                    let cover_img = if s.current_hd_art_url == song.thumbnail_url && !ui.ImageId.is_none(s.current_hd_art_img) {
+                        s.current_hd_art_img
+                    } else {
+                        art_id_for(s, song.thumbnail_url)
+                    }
+
+                    v.row("amb_stage", ui.Box { w: .Fixed { pt: stage_w }, h: .Fill, gap: 56.0, align: .Center }) { mut v =>
+                        // Left Column: Commanding HD Album Cover (CLICK TO PAUSE / UNPAUSE!) + Title & Artist
+                        let cover_wrap = v.style(ui.Style {
+                            shadow_blur: 32.0
+                            shadow_dy: 12.0
+                            shadow_alpha: 0.52
+                            radius: 12.0
+                        })
+                        v.col("amb_left", ui.Box { w: .Fixed { pt: cover_sz + 16.0 }, h: .Fill, gap: 18.0, align: .Center, justify: .Center }) { mut v =>
+                            v.stack("cov_sh", ui.Box { w: .Fixed { pt: cover_sz }, h: .Fixed { pt: cover_sz }, style: cover_wrap }) { mut v =>
+                                v.on_click(Msg.TogglePlayPause)
+                                art_tile_with_id(mut v, "big_cover", cover_img, song.title, cover_sz, 12.0, false)
+                                // Subtle pause indicator overlay when paused so click-to-pause feels super tactile
+                                if s.audio_state == .Paused {
+                                    let pause_veil = v.style(ui.Style {
+                                        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.34))
+                                        radius: 12.0
+                                    })
+                                    let badge_st = v.style(ui.Style {
+                                        bg: .Some(ui.Color.srgb(16u8, 16u8, 18u8, 0.82))
+                                        radius: 32.0
+                                        corners: .Circle
+                                        pad: ui.Insets.all(16.0)
+                                    })
+                                    v.col("pv", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: pause_veil }) { mut v =>
+                                        v.col("pb", ui.Box { w: .Hug, h: .Hug, style: badge_st }) { mut v =>
+                                            icon_play(mut v, "pi", 28.0, ui.Color.srgb(255u8, 255u8, 255u8, 0.96))
+                                        }
+                                    }
+                                }
+                            }
+                            let t_st = v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_BOLD), color: .Some(p.text) })
+                            let a_st = v.style(ui.Style { font: ui.Font.sized(14.5, ui.FACE_REGULAR), color: .Some(p.text_secondary) })
+                            v.col("meta", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                                v.text("t", trunc_text(song.title, 38), t_st)
+                                v.row("ar_btn", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                                    if !song.artist_id.is_empty() {
+                                        v.on_click(Msg.OpenArtist { browse_id: song.artist_id.clone() })
+                                    }
+                                    v.text("a", trunc_text(song.artist, 42), a_st)
+                                }
+                            }
+                        }
+
+                        // Right Column: Animated Underline Tab Strip + Zoomed-In Full-Height Content
+                        let right_panel_st = v.style(ui.Style {
+                            pad: ui.Insets { left: 4.0, top: 6.0, right: 8.0, bottom: 10.0, specified: true }
+                        })
+                        v.col("amb_right", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: right_panel_st }) { mut v =>
+                            v.row("np_tabs", ui.Box { w: .Fill, h: .Hug, gap: 26.0, align: .Center }) { mut v =>
+                                np_tab_item(mut v, "t_up", "Up next", s.now_playing_tab == .UpNext, use_motion, p, .UpNext)
+                                np_tab_item(mut v, "t_ly", "Lyrics", s.now_playing_tab == .Lyrics, use_motion, p, .Lyrics)
+                                np_tab_item(mut v, "t_re", "Related", s.now_playing_tab == .Related, use_motion, p, .Related)
+                                v.space()
+                                if s.now_playing_tab == .Lyrics {
+                                    let src_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(p.text_muted) })
+                                    if !s.lyrics.source.is_empty() {
+                                        v.text("lsrc", s.lyrics.source, src_st)
+                                    }
+                                    let tr_st = v.style(ui.Style {
+                                        bg: .Some(if s.show_lyrics_translation { p.pill_active_bg } else { p.hover })
+                                        color: .Some(if s.show_lyrics_translation { p.pill_active_fg } else { p.text_secondary })
+                                        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+                                        radius: 10.0
+                                        pad: ui.Insets.xy(10.0, 4.0)
+                                    })
+                                    v.button_styled("tr_tog", "A/文", tr_st, Msg.ToggleLyricsTranslation)
+                                }
+                            }
+
+                            // Keep Lyrics container rock-solid (no fade_enter/animate churn during 30fps playback!)
+                            let tab_pane_st = v.style(ui.Style {
+                                fade_enter: use_motion
+                                enter_dy: if use_motion { 8.0 } else { 0.0 }
+                            })
+                            match s.now_playing_tab {
+                                .UpNext => {
+                                    v.col("pane_upnext", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: tab_pane_st }) { mut v =>
+                                        draw_np_up_next(mut v, s, p)
+                                    }
+                                }
+                                .Lyrics => {
+                                    v.col("pane_lyrics", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                                        draw_np_dynamic_lyrics(mut v, s, p)
+                                    }
+                                }
+                                .Related => {
+                                    v.col("pane_related", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: tab_pane_st }) { mut v =>
+                                        draw_np_related(mut v, s, p)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn np_tab_item(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    use_motion: bool,
+    p: MaterialPalette,
+    tab: NowPlayingTab,
+) {
+    let underline_w = v.spring("np_u_${key}", if active { 54.0 } else { 0.0 }, motion.SNAP)
+    let eff_w: f32 = if use_motion { underline_w } else if active { 54.0 } else { 0.0 }
+    let txt_st = v.style(ui.Style {
+        font: ui.Font.sized(14.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+        color: .Some(if active { p.text } else { p.text_muted })
+        hover_color: .Some(p.text)
+        pad: ui.Insets.xy(2.0, 5.0)
+    })
+    let bar_st = v.style(ui.Style {
+        bg: .Some(if eff_w > 1.0 { p.text } else { ui.Color.clear() })
+        radius: 1.5
+    })
+    v.col(key, ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        v.on_click(Msg.SetNowPlayingTab { tab })
+        v.text("l", label, txt_st)
+        v.rect("u", ui.Box { w: .Fixed { pt: std.num.max<f32>(eff_w, 0.0) }, h: .Fixed { pt: 2.0 }, style: bar_st })
+    }
+}
+
+priv fn draw_np_up_next(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
+    let muted = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(p.text_muted) })
+    let act_btn = v.style(ui.Style {
+        color: .Some(p.text_secondary)
+        hover_bg: .Some(p.hover)
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+    v.row("un_bar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.text("ctx", "Playing from  ${s.playing_context}", muted)
+        v.space()
+        v.button_styled("rad", "Radio", act_btn, Msg.StartRadioFromCurrent)
+        v.button_styled("rst", "Reset", act_btn, Msg.ResetQueue)
+        v.button_styled("clr", "Clear", act_btn, Msg.ClearQueue)
+    }
+    v.scroll("un_scroll", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
+        let start_prev: u64 = if s.queue_index > 4 { s.queue_index - 4 } else { 0 }
+        for i in start_prev..s.queue_index {
+            queue_compact_row(mut v, "up_p_${i}", s, p, s.queue[i], i, false, true)
+        }
+        if s.queue_index < s.queue.len() {
+            v.text("cur_h", "Now playing · From ${s.playing_context}", muted)
+            queue_compact_row(mut v, "up_cur", s, p, s.queue[s.queue_index], s.queue_index, true, false)
+        }
+        if s.queue_index + 1 < s.queue.len() {
+            v.text("nxt_h", "Up next", muted)
+            let end_ix = std.num.min<u64>(s.queue.len(), s.queue_index + 30)
+            for i in (s.queue_index + 1)..end_ix {
+                queue_compact_row(mut v, "up_n_${i}", s, p, s.queue[i], i, false, false)
+            }
+        }
+    }
+}
+
+/// Maple Dynamic Word-by-Word Syllable-Ramp Karaoke Lyrics (FULL-PAGE fill + smooth letter-by-letter glow!).
+priv fn draw_np_dynamic_lyrics(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
+    if s.lyrics_loading {
+        let ld = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_MEDIUM), color: .Some(p.text_muted) })
+        v.spacer("ls0", .Fill, .Fixed { pt: 64.0 })
+        v.text("ld", "Searching Apple Music, BetterLyrics & LRCLIB...", ld)
+        return
+    }
+    if s.lyrics.lines.is_empty() {
+        let em = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_MEDIUM), color: .Some(p.text_muted) })
+        v.spacer("le0", .Fill, .Fixed { pt: 64.0 })
+        v.text("em", "No synchronized lyrics found for this track.", em)
+        return
+    }
+
+    let font_scale = std.num.clamp<f32>(s.settings.lyrics_font_scale, 0.80, 1.35)
+    // Large, commanding Maple lyrics typography (matching reference photo!)
+    let active_sz = 34.0 * font_scale
+    let other_sz = 31.0 * font_scale
+    let wrap_cols: u64 = if font_scale > 1.12 { 24 } else { 29 }
+    let base_rgb_r: u8 = if p.is_dark { 255u8 } else { 24u8 }
+    let base_rgb_g: u8 = if p.is_dark { 255u8 } else { 24u8 }
+    let base_rgb_b: u8 = if p.is_dark { 255u8 } else { 28u8 }
+
+    let tr_active_st = v.style(ui.Style {
+        font: ui.Font.sized(16.0, ui.FACE_MEDIUM)
+        color: .Some(p.text_secondary)
+    })
+    let tr_dim_st = v.style(ui.Style {
+        font: ui.Font.sized(14.5, ui.FACE_REGULAR)
+        color: .Some(p.text_muted)
+    })
+    // ZERO animate / fade_enter / scroll_fade_top on lyric rows -> 100% flicker-free 30fps playback!
+    let line_box = v.style(ui.Style {
+        hover_bg: .Some(p.hover)
+        radius: 10.0
+        pad: ui.Insets.xy(8.0, 5.0)
+    })
+
+    // Full-page dynamic window: 3 past lines above active + active + up to 14 upcoming lines filling 100% of height!
+    let active_ix = active_lyric_index(s.lyrics, s.position_ms)
+    let total = s.lyrics.lines.len()
+    let win_start: u64 = 0
+    let win_end: u64 = total
+    if s.lyrics.synced && total > 18 {
+        if active_ix is .Some(ai) {
+            win_start = if ai > 3 { ai - 3 } else { 0 }
+            win_end = std.num.min<u64>(total, win_start + 18)
+        } else {
+            win_end = std.num.min<u64>(total, 18)
+        }
+    }
+
+    v.scroll("dyn_lyrics", ui.Box { w: .Fill, h: .Fill, gap: 18.0 }) { mut v =>
+        for i in win_start..win_end {
+            let line = s.lyrics.lines[i]
+            let is_active = match active_ix {
+                .Some(ai) => ai == i
+                .None => false
+            }
+            let is_past = match active_ix {
+                .Some(ai) => i < ai
+                .None => false
+            }
+            let line_alpha: f32 = if is_active {
+                1.0
+            } else if is_past {
+                let back = match active_ix { .Some(ai) => ai - i, .None => 1 }
+                if back >= 3 { 0.16 } else if back == 2 { 0.24 } else { 0.30 }
+            } else {
+                let fwd = match active_ix { .Some(ai) => if i > ai { i - ai } else { 1 }, .None => i }
+                if fwd >= 9 { 0.20 } else if fwd >= 6 { 0.27 } else { 0.35 }
+            }
+
+            v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: line_box }) { mut v =>
+                if s.lyrics.synced && line.time_ms >= 0 {
+                    v.on_click(Msg.SeekToMs { ms: line.time_ms })
+                }
+                if is_active {
+                    let vis_rows = build_active_syllable_rows(line, s.position_ms, wrap_cols, s.settings.lyrics_syllable_fade)
+                    for ri in 0..vis_rows.len() {
+                        let spans = vis_rows[ri]
+                        v.row("ar_${ri}", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Center }) { mut v =>
+                            for si in 0..spans.len() {
+                                let sp = spans[si]
+                                let st = v.style(ui.Style {
+                                    font: ui.Font.sized(active_sz, ui.FACE_BOLD)
+                                    color: .Some(ui.Color.srgb(base_rgb_r, base_rgb_g, base_rgb_b, sp.alpha))
+                                })
+                                v.text("c_${si}", sp.text, st)
+                            }
+                        }
+                    }
+                } else {
+                    let wrapped = wrap_lyric_text(line.text, wrap_cols)
+                    let dim_st = v.style(ui.Style {
+                        font: ui.Font.sized(other_sz, ui.FACE_BOLD)
+                        color: .Some(ui.Color.srgb(base_rgb_r, base_rgb_g, base_rgb_b, line_alpha))
+                    })
+                    for ri in 0..wrapped.len() {
+                        v.text("wr_${ri}", wrapped[ri], dim_st)
+                    }
+                }
+                if s.show_lyrics_translation && !line.translation.is_empty() {
+                    v.text("tr", line.translation, if is_active { tr_active_st } else { tr_dim_st })
+                }
+            }
+        }
+        v.spacer("ly_pad", .Fill, .Fixed { pt: 48.0 })
+    }
+}
+
+priv fn draw_np_related(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
+    let muted = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.text_muted) })
+    let hdr = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_BOLD), color: .Some(p.text) })
+    v.scroll("rel_scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+        if s.related_sections.is_empty() {
+            v.text("em", "Loading related tracks & similar artists from YouTube Music...", muted)
+        } else {
+            for si in 0..s.related_sections.len() {
+                let sec = s.related_sections[si]
+                v.text("rh_${si}", sec.title, hdr)
+                let cnt = std.num.min<u64>(sec.items.len(), 8)
+                for ii in 0..cnt {
+                    match sec.items[ii] {
+                        .Track { song } => song_row(mut v, "rs_${si}_${ii}", s, p, song, .None)
+                        .Album { album } => {
+                            let row_st = v.style(ui.Style { hover_bg: .Some(p.hover), radius: 8.0, pad: ui.Insets.xy(8.0, 6.0) })
+                            let t_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_MEDIUM), color: .Some(p.text) })
+                            v.row("ra_${si}_${ii}", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }) { mut v =>
+                                v.on_click(Msg.OpenAlbum { browse_id: album.browse_id.clone() })
+                                art_tile(mut v, "a", s, album.thumbnail_url, album.title, 40.0, 6.0, false)
+                                v.col("m", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                    v.text("t", album.title, t_st)
+                                    v.text("s", "Album · ${album.artist}", muted)
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Google / YouTube Music Sign-In & Account Modal (Maple-style one-click Google login!).
+pub fn account_signin_modal(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
+    let backdrop = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.65)), pad: ui.Insets.all(32.0) })
+    let sheet = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 16.0
+        pad: ui.Insets.all(24.0)
+    })
+    let hdr_st = v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_BOLD), color: .Some(p.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.text_secondary) })
+    let primary_btn = v.style(ui.Style {
+        bg: .Some(p.pill_active_bg)
+        hover_bg: .Some(p.pill_active_bg.with_alpha(0.88))
+        color: .Some(p.pill_active_fg)
+        font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD)
+        radius: 10.0
+        pad: ui.Insets.xy(18.0, 10.0)
+    })
+    let sec_btn = v.style(ui.Style {
+        bg: .Some(p.surface_container)
+        hover_bg: .Some(p.surface_elevated)
+        color: .Some(p.text)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        radius: 10.0
+        pad: ui.Insets.xy(14.0, 8.0)
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(p.surface_container)
+        border_w: 1.0
+        border: .Some(p.border)
+        color: .Some(p.text)
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+
+    v.col("acc_bg", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
+        v.col("acc_card", ui.Box { w: .Fixed { pt: 460.0 }, h: .Hug, gap: 16.0, style: sheet }) { mut v =>
+            v.row("ah", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.text("t", "YouTube Music Account", hdr_st)
+                v.space()
+                v.button_styled("cls", "Close", sec_btn, Msg.CloseOverlay)
+            }
+
+            if s.account.signed_in {
+                v.row("prof", ui.Box { w: .Fill, h: .Hug, gap: 14.0, align: .Center }) { mut v =>
+                    art_tile(mut v, "av", s, s.account.avatar_url, s.account.name, 52.0, 26.0, true)
+                    v.col("pm", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        let nm_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_BOLD), color: .Some(p.text) })
+                        v.text("n", s.account.name, nm_st)
+                        let hdl = if s.account.handle.is_empty() { "Signed in to YouTube Music" } else { s.account.handle.clone() }
+                        v.text("h", hdl, sub_st)
+                    }
+                }
+                v.text("stat", "Synced: ${s.cloud.playlists.len()} playlists · ${s.cloud.liked_songs.len()} liked songs · ${s.cloud.albums.len()} albums", sub_st)
+                v.row("acts", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                    v.button_styled("sync", if s.cloud_loading { "Syncing..." } else { "Sync Library Now" }, primary_btn, Msg.RefreshCloudLibrary)
+                    v.button_styled("so", "Sign Out", sec_btn, Msg.SignOutGoogle)
+                }
+            } else {
+                v.text("desc", "Sign in with your Google account to sync your playlists, liked songs, albums, subscriptions, history, and personalized Quick Picks.", sub_st)
+                v.button_styled(
+                    "g_signin",
+                    if s.signing_in { "Waiting for Google Sign-In window..." } else { "Sign in with Google (Browser Window)" },
+                    primary_btn,
+                    Msg.StartGoogleSignIn,
+                )
+                v.text("or", "Or paste your music.youtube.com Cookie header manually:", sub_st)
+                v.row("ck", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.field(
+                        "ck_m",
+                        "SAPISID=...; __Secure-3PAPISID=...; SID=...",
+                        s.settings.cookie,
+                        ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: field_st },
+                        |move text| { Msg.CookieChanged { text: move text } },
+                    )
+                    v.button_styled("ck_ok", "Connect", sec_btn, Msg.SaveCookie)
+                }
+            }
+        }
+    }
+}
+
+/// Reusable song row for lists, albums, search, and playlists.
+pub fn song_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    s: AppState,
+    p: MaterialPalette,
+    song: Song,
+    track_num: Option<u64>,
+) {
+    let is_cur = match s.current_song {
+        .Some(cs) => cs.id == song.id
+        .None => false
+    }
+    let liked = song.liked || song_is_liked(s, song.id)
+    let downloaded = song.downloaded || song_is_downloaded(s, song.id)
+    let row_st = v.style(ui.Style {
+        bg: .Some(if is_cur { p.surface_container } else { ui.Color.clear() })
+        hover_bg: .Some(p.hover)
+        pressed_bg: .Some(p.pressed)
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(14.5, if is_cur { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+        color: .Some(if is_cur { p.primary } else { p.text })
+    })
+    let sub_st = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        color: .Some(p.text_muted)
+    })
+    let icon_btn_st = v.style(ui.Style {
+        radius: 16.0
+        corners: .Circle
+        pad: ui.Insets.all(6.0)
+        hover_bg: .Some(p.hover)
+    })
+
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: row_st }) { mut v =>
+        v.row("pa", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center }) { mut v =>
+            v.on_click(Msg.PlaySong { song: song.clone() })
+            match track_num {
+                .Some(n) => {
+                    v.col("idx", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center }) { mut v =>
+                        if is_cur {
+                            icon_eq_bars(mut v, "eq", 19.0, p.primary, s.eq_bands, s.audio_state == .Playing)
+                        } else {
+                            v.text("n", "${n}", sub_st)
+                        }
+                    }
+                }
+                .None => {
+                    art_tile(mut v, "art", s, song.thumbnail_url, song.title, 48.0, 7.0, false)
+                }
+            }
+            v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("title", trunc_text(song.title, 52), title_st)
+                let dur = if song.duration_sec > 0 { " · ${format_duration(song.duration_sec)}" } else { "" }
+                let alb = if !song.album.is_empty() && track_num is .None { " · ${song.album}" } else { "" }
+                v.text("sub", trunc_text("${song.artist}${alb}${dur}", 64), sub_st)
+            }
+        }
+        v.row("acts", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.col("lk", ui.Box { w: .Hug, h: .Hug, style: icon_btn_st }) { mut v =>
+                v.on_click(Msg.ToggleLikeSong { song: song.clone() })
+                icon_heart(mut v, "h", 18.0, if liked { p.heart } else { p.text_muted }, liked)
+            }
+            v.col("dl", ui.Box { w: .Hug, h: .Hug, style: icon_btn_st }) { mut v =>
+                v.on_click(Msg.DownloadSong { song: song.clone() })
+                icon_download(mut v, "d", 18.0, if downloaded { p.success } else { p.text_muted }, downloaded)
+            }
+            v.col("pl", ui.Box { w: .Hug, h: .Hug, style: icon_btn_st }) { mut v =>
+                v.on_click(Msg.OpenAddToPlaylist { song: song.clone() })
+                icon_playlist(mut v, "p", 18.0, p.text_muted)
+            }
+        }
+    }
+}
+
+/// Crisp Maple Square Artwork Card (zoomed-in, bolder typography!).
+pub fn maple_square_card(
+    mut v: ui.View<Msg>,
+    key: str,
+    s: AppState,
+    p: MaterialPalette,
+    title: str,
+    subtitle: str,
+    thumb_url: str,
+    side: f32,
+    circle_art: bool,
+    move msg: Msg,
+) {
+    let card_st = v.style(ui.Style {
+        hover_bg: .Some(p.hover)
+        radius: 10.0
+        pad: ui.Insets.all(6.0)
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(p.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.text_muted) })
+    v.col(key, ui.Box { w: .Fixed { pt: side + 12.0 }, h: .Hug, gap: 7.0, style: card_st }) { mut v =>
+        v.on_click(move msg)
+        art_tile(mut v, "cover", s, thumb_url, title, side, 8.0, circle_art)
+        v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text("t", trunc_text(title, 18), title_st)
+            if !subtitle.is_empty() {
+                v.text("s", trunc_text(subtitle, 20), sub_st)
+            }
+        }
+    }
+}
+
+pub fn sleep_timer_overlay(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
+    let backdrop = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.65)), pad: ui.Insets.all(32.0) })
+    let sheet = v.style(ui.Style { bg: .Some(p.surface), border_w: 1.0, border: .Some(p.border), radius: 16.0, pad: ui.Insets.all(22.0) })
+    let hdr_st = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_BOLD), color: .Some(p.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.text_secondary) })
+    let opt_st = v.style(ui.Style {
+        bg: .Some(p.surface_container)
+        hover_bg: .Some(p.surface_elevated)
+        color: .Some(p.text)
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+        radius: 8.0
+        pad: ui.Insets.xy(14.0, 9.0)
+    })
+    v.col("sl_bg", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
+        v.col("sl_card", ui.Box { w: .Fixed { pt: 360.0 }, h: .Hug, gap: 14.0, style: sheet }) { mut v =>
+            v.row("h", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.text("t", "Sleep Timer", hdr_st)
+                v.space()
+                v.button_styled("cls", "Close", opt_st, Msg.CloseOverlay)
+            }
+            v.text("rem", if s.sleep_remaining_ms > 0 { "Pausing in ${format_ms(s.sleep_remaining_ms)}" } else { "Pause playback automatically" }, sub_st)
+            v.row("r1", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                v.button_styled("m5", "5 min", opt_st, Msg.SetSleepTimer { minutes: 5 })
+                v.button_styled("m15", "15 min", opt_st, Msg.SetSleepTimer { minutes: 15 })
+                v.button_styled("m30", "30 min", opt_st, Msg.SetSleepTimer { minutes: 30 })
+            }
+            v.row("r2", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                v.button_styled("m45", "45 min", opt_st, Msg.SetSleepTimer { minutes: 45 })
+                v.button_styled("m60", "60 min", opt_st, Msg.SetSleepTimer { minutes: 60 })
+                v.button_styled("m0", "Off", opt_st, Msg.SetSleepTimer { minutes: 0 })
+            }
+        }
+    }
+}
+
+pub fn audio_effects_overlay(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
+    let backdrop = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.65)), pad: ui.Insets.all(32.0) })
+    let sheet = v.style(ui.Style { bg: .Some(p.surface), border_w: 1.0, border: .Some(p.border), radius: 16.0, pad: ui.Insets.all(22.0) })
+    let hdr_st = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_BOLD), color: .Some(p.text) })
+    let lbl_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(p.text) })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(p.surface_container)
+        hover_bg: .Some(p.surface_elevated)
+        color: .Some(p.text)
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 6.0)
+    })
+    let tok = ui_token_theme(s.settings.theme)
+
+    v.col("fx_bg", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
+        v.col("fx_card", ui.Box { w: .Fixed { pt: 440.0 }, h: .Hug, gap: 14.0, style: sheet }) { mut v =>
+            v.row("h", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("t", "Sound & Audio DSP", hdr_st)
+                v.space()
+                v.button_styled("slp", "Sleep Timer", btn_st, Msg.OpenOverlay { overlay: .SleepTimerSheet })
+                v.button_styled("rst", "Reset", btn_st, Msg.ResetAudioEffects)
+                v.button_styled("cls", "Done", btn_st, Msg.CloseOverlay)
+            }
+            ui.kit.switch(mut v, "sw_sil", "Skip Silence", s.settings.skip_silence, Msg.ToggleSkipSilence, tok)
+            ui.kit.switch(mut v, "sw_nrm", "Audio Normalization", s.settings.normalize_audio, Msg.ToggleNormalize, tok)
+
+            let tempo_pct = std.f32.round(s.settings.tempo * 100.0).to_u64()
+            v.col("tb", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                v.text("tl", "Tempo: ${tempo_pct}%", lbl_st)
+                ui.kit.slider(mut v, "st", "Tempo", s.settings.tempo, ui.kit.SliderSpec { min: 0.5, max: 2.0, step: 0.05, width: 380.0 }, tok, |val| { Msg.SetTempo { tempo: val } })
+            }
+            let pitch_i = std.f32.round(s.settings.pitch).to_i64()
+            v.col("pb", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                v.text("pl", "Pitch Shift: ${pitch_i} semitones", lbl_st)
+                ui.kit.slider(mut v, "sp", "Pitch", s.settings.pitch, ui.kit.SliderSpec { min: -12.0, max: 12.0, step: 1.0, width: 380.0 }, tok, |val| { Msg.SetPitch { pitch: val } })
+            }
+        }
+    }
+}
+
+pub fn add_to_playlist_overlay(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
+    let backdrop = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.65)), pad: ui.Insets.all(32.0) })
+    let sheet = v.style(ui.Style { bg: .Some(p.surface), border_w: 1.0, border: .Some(p.border), radius: 16.0, pad: ui.Insets.all(22.0) })
+    let hdr_st = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_BOLD), color: .Some(p.text) })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(p.surface_container)
+        hover_bg: .Some(p.surface_elevated)
+        color: .Some(p.text)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 8.0)
+    })
+    let field_st = v.style(ui.Style { bg: .Some(p.surface_container), color: .Some(p.text), radius: 8.0, pad: ui.Insets.xy(10.0, 6.0) })
+
+    v.col("ap_bg", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
+        v.col("ap_card", ui.Box { w: .Fixed { pt: 400.0 }, h: .Hug, gap: 12.0, style: sheet }) { mut v =>
+            v.row("h", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.text("t", "Add to Playlist", hdr_st)
+                v.space()
+                v.button_styled("cls", "Close", btn_st, Msg.CloseOverlay)
+            }
+            v.row("np", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.field("np_in", "New playlist name...", s.new_playlist_name, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: field_st }, |move name| { Msg.NewPlaylistNameChanged { name: move name } })
+                v.button_styled("cr", "Create", btn_st, Msg.CreatePlaylist)
+            }
+            for i in 0..s.playlists.len() {
+                let pl = s.playlists[i]
+                v.button_styled("pl_${i}", "${pl.title} (${pl.song_count})", btn_st, Msg.ConfirmAddToPlaylist { playlist_id: pl.id.clone() })
+            }
+        }
+    }
+}

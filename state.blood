@@ -1,0 +1,272 @@
+namespace innertune
+
+@derive(Copy, Eq, Show)
+pub enum PlayerOverlay {
+    None
+    FullPlayer
+    AccountModal
+    SleepTimerSheet
+    AudioEffectsSheet
+    AddToPlaylistSheet
+}
+
+pub enum Msg {
+    Tick
+    Navigate { pub screen: Screen }
+    GoBack
+    GoForward
+    // Account & Google Sign-In
+    StartGoogleSignIn
+    SignOutGoogle
+    RefreshCloudLibrary
+    // Home Moods & Pagination
+    SelectMood { pub mood: str }
+    QuickPicksPage { pub delta: i64 }
+    LibraryRowPage { pub delta: i64 }
+    RefreshHome
+    ShuffleQuickPicks
+    // Library & Local Files
+    SetLibraryTab { pub tab: LibraryTab }
+    SetLibrarySource { pub src: LibrarySource }
+    LocalDirChanged { pub dir: str }
+    ScanLocalMusic
+    // Search
+    SearchInputChanged { pub text: str }
+    SearchSubmit
+    SearchPickQuery { pub query: str }
+    SearchSetFilter { pub filter: SearchFilter }
+    FocusSearch
+    // Browse & Details
+    OpenAlbum { pub browse_id: str }
+    OpenArtist { pub browse_id: str }
+    OpenPlaylist { pub id: str, pub is_local: bool }
+    PlayAlbumAll { pub shuffle: bool }
+    PlayArtistShuffle
+    StartArtistRadio
+    PlayPlaylistAll { pub shuffle: bool }
+    // Playback
+    PlaySong { pub song: Song }
+    PlaySongInContext { pub songs: Vec<Song>, pub index: u64, pub context: str }
+    PlaySongFromQueue { pub index: u64 }
+    PlayLibrarySongs { pub shuffle: bool }
+    TogglePlayPause
+    NextTrack
+    PrevTrack
+    SeekToRatio { pub ratio: f32 }
+    SeekToMs { pub ms: i64 }
+    SeekDeltaMs { pub delta: i64 }
+    CycleRepeat
+    ToggleShuffle
+    SetVolume { pub vol: f32 }
+    ToggleMute
+    // Track Actions
+    ToggleLikeSong { pub song: Song }
+    ToggleLikeCurrent
+    DownloadSong { pub song: Song }
+    DownloadCurrent
+    AddSongToQueue { pub song: Song }
+    RemoveFromQueue { pub index: u64 }
+    ResetQueue
+    ClearQueue
+    StartRadioFromCurrent
+    // Ambient Now Playing & Overlays
+    OpenOverlay { pub overlay: PlayerOverlay }
+    CloseOverlay
+    SetNowPlayingTab { pub tab: NowPlayingTab }
+    ToggleQueueSidebar
+    TogglePlayerLyrics
+    ToggleLyricsTranslation
+    SetSleepTimer { pub minutes: u64 }
+    // Audio Effects
+    ToggleSkipSilence
+    ToggleNormalize
+    SetTempo { pub tempo: f32 }
+    SetPitch { pub pitch: f32 }
+    ResetAudioEffects
+    // Playlists & History
+    SetSongsFilter { pub filter: SongsFilter }
+    NewPlaylistNameChanged { pub name: str }
+    CreatePlaylist
+    DeletePlaylist { pub id: str }
+    OpenAddToPlaylist { pub song: Song }
+    ConfirmAddToPlaylist { pub playlist_id: str }
+    RemoveSongFromOpenPlaylist { pub song_id: str }
+    ClearHistory
+    // Themes & Settings
+    SetSettingsTab { pub tab: SettingsTab }
+    SetMapleTheme { pub theme: MapleTheme }
+    ToggleDynamicTheme
+    SetPageWidth { pub width: PageWidth }
+    ToggleTranslucentPlayer
+    ToggleReduceMotion
+    SetLyricsFontScale { pub scale: f32 }
+    SetStartupScreen { pub screen: Screen }
+    ToggleGaplessPlayback
+    ToggleAutoRadio
+    ToggleLyricsEnabled
+    ToggleLyricsSyllableFade
+    ToggleAutoTranslateLyrics
+    ToggleCompactMode
+    SetAudioQuality { pub quality: AudioQuality }
+    SetEqPreset { pub preset: EqPreset }
+    SetEqBass { pub db: f32 }
+    SetEqTreble { pub db: f32 }
+    SetBufferFrames { pub frames: u64 }
+    ResetEq
+    // Discord Rich Presence Customization
+    ToggleDiscordEnabled
+    DiscordClientIdChanged { pub text: str }
+    SetDiscordDisplayMode { pub mode: DiscordDisplayMode }
+    DiscordDetailsTplChanged { pub text: str }
+    DiscordStateTplChanged { pub text: str }
+    DiscordLargeTextTplChanged { pub text: str }
+    DiscordButtonLabelChanged { pub text: str }
+    ToggleDiscordShowArt
+    ToggleDiscordShowTimestamps
+    ToggleDiscordShowButton
+    ToggleDiscordShowPaused
+    ResetDiscordDefaults
+    // Account & App
+    CookieChanged { pub text: str }
+    SaveCookie
+    DismissToast
+    WindowMinimize
+    WindowToggleMaximize
+    WindowClose
+    Quit
+}
+
+pub struct AppState {
+    // Navigation (Back + Forward stack just like Maple!)
+    pub screen: Screen = .Home
+    pub nav_stack: Vec<Screen> = []
+    pub fwd_stack: Vec<Screen> = []
+    pub overlay: PlayerOverlay = .None
+    pub now_playing_tab: NowPlayingTab = .Lyrics
+    pub settings_tab: SettingsTab = .Playback
+    pub win_w: f32 = 1360.0
+    pub win_h: f32 = 820.0
+    pub win_maximized: bool = false
+    pub frameless_applied: bool = false
+    pub discord_connected: bool = false
+    pub prefetched_song_id: str = ""
+    pub prefetched_stream_url: str = ""
+    pub prefetch_requested_id: str = ""
+
+    // Signed-in Google / YouTube Music Account
+    pub account: AccountInfo = AccountInfo {}
+    pub signing_in: bool = false
+    pub cloud_loading: bool = false
+    pub cloud: CloudLibraryData = CloudLibraryData {}
+
+    // Dynamic Theme & Ambient Backdrop
+    pub active_seed: RgbSeed = default_seed()
+    pub album_seed: RgbSeed = default_seed()
+    pub ambient_bg_img: ui.ImageId = ui.ImageId.none()
+    pub ambient_bg_dirty: bool = true
+    pub settings: AppSettings = AppSettings {}
+
+    // Home & Explore
+    pub active_mood: str = "All"
+    pub quick_picks_page: u64 = 0
+    pub home_loading: bool = true
+    pub home_error: str = ""
+    pub home_sections: Vec<HomeSection> = []
+    pub explore_loading: bool = false
+    pub explore_sections: Vec<HomeSection> = []
+
+    // Search
+    pub search_query: str = ""
+    pub search_filter: SearchFilter = .All
+    pub search_loading: bool = false
+    pub search_suggestions: Vec<str> = []
+    pub search_history: Vec<str> = []
+    pub search_results: SearchResults = SearchResults {}
+
+    // Detail Screens
+    pub detail_loading: bool = false
+    pub current_album: Option<AlbumDetail> = .None
+    pub current_artist: Option<ArtistDetail> = .None
+    pub current_playlist: Option<PlaylistDetail> = .None
+
+    // Library (Unified YouTube Music Cloud + On This Computer + Local SQLite)
+    pub library_tab: LibraryTab = .Playlists
+    pub library_source: LibrarySource = .All
+    pub library_songs: Vec<Song> = []
+    pub local_songs: Vec<Song> = []
+    pub songs_filter: SongsFilter = .All
+    pub playlists: Vec<PlaylistSummary> = []
+    pub new_playlist_name: str = ""
+    pub add_to_playlist_target: Option<Song> = .None
+    pub history: Vec<HistoryEntry> = []
+    pub stats: ListeningStats = ListeningStats {}
+
+    // Playback, Queue & Related
+    pub queue: Vec<Song> = []
+    pub queue_index: u64 = 0
+    pub playing_context: str = "Quick picks"
+    pub current_song: Option<Song> = .None
+    pub current_stream_url: str = ""
+    pub audio_state: AudioState = .Stopped
+    pub position_ms: i64 = 0
+    pub duration_ms: i64 = 0
+    pub repeat_mode: RepeatMode = .Off
+    pub shuffle_on: bool = false
+    pub muted: bool = false
+    pub prev_volume: f32 = 0.85
+    pub eq_bands: [f32; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+    pub related_sections: Vec<HomeSection> = []
+
+    // Dynamic Word-by-Word Lyrics
+    pub show_lyrics_translation: bool = false
+    pub lyrics_loading: bool = false
+    pub lyrics: LyricsDoc = LyricsDoc {}
+
+    // Sleep timer
+    pub sleep_remaining_ms: i64 = 0
+    pub sleep_last_tick_ms: i64 = 0
+
+    // Artwork GPU texture LRU pool (hard-capped at 96 x 128x128 slots = ~6 MB RAM total!) + 1 reusable 512x512 HD slot
+    pub art_textures: Map<str, ui.ImageId> = Map.new()
+    pub art_lru_urls: Vec<str> = []
+    pub art_seeds: Map<str, RgbSeed> = Map.new()
+    pub art_requested: Set<str> = Set.new()
+    pub mosaic_seeds: Vec<RgbSeed> = []
+    pub current_hd_art_url: str = ""
+    pub current_hd_art_img: ui.ImageId = ui.ImageId.none()
+
+    // Toast & timing
+    pub toast_text: str = ""
+    pub toast_ticks: u64 = 0
+    pub tick_count: u64 = 0
+
+    // Storage paths
+    pub data_dir: str = ""
+    pub db_path: str = ""
+    pub downloads_dir: str = ""
+    pub art_cache_dir: str = ""
+    pub auth_profile_dir: str = ""
+    pub signin_script_path: str = ""
+}
+
+pub fn song_is_liked(s: AppState, song_id: str) -> bool {
+    for ls in s.library_songs {
+        if ls.id == song_id { return ls.liked }
+    }
+    for cs in s.cloud.liked_songs {
+        if cs.id == song_id { return true }
+    }
+    false
+}
+
+pub fn song_is_downloaded(s: AppState, song_id: str) -> bool {
+    for ls in s.library_songs {
+        if ls.id == song_id { return ls.downloaded }
+    }
+    false
+}
+
+pub fn art_id_for(s: AppState, url: str) -> ui.ImageId {
+    if url.is_empty() { return ui.ImageId.none() }
+    s.art_textures.lookup(url) ?? ui.ImageId.none()
+}

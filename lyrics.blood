@@ -1,0 +1,927 @@
+namespace innertune
+
+priv const LYRICS_UA: str = "Euphony/0.3.0 (Blood YouTube Music Client)"
+
+/// Multi-source dynamic word-by-word lyrics resolver (matching Maple's exact provider stack):
+/// 1. Local sidecar `.ttml` / `.lrc` (when playing a local file)
+/// 2. Binimum Apple Music TTML catalogue (`lyrics-api.binimum.org` — true word-by-word TTML!)
+/// 3. BetterLyrics TTML catalogue (`api.betterlyrics.org/getLyrics` — word-by-word TTML!)
+/// 4. LRCLIB (`lrclib.net/api/search` — parses 2026 `lyricsfile` word-by-word YAML + `syncedLyrics` LRC!)
+/// 5. BetterLyrics Unison (`unison.betterlyrics.org/lyrics?v=<videoId>` — crowdsourced word-by-word TTML!)
+/// 6. YouTube Music Official InnerTube Lyrics (`MPLYt_...`) as fallback!
+pub fn fetch_lyrics_best(
+    song_id: str,
+    title: str,
+    artist: str,
+    album: str,
+    duration_sec: u64,
+    local_path: str,
+    cookie: str,
+) -> LyricsDoc needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    // 1. Local sidecar .ttml / .lrc
+    if !local_path.is_empty() {
+        let base = strip_file_ext(local_path)
+        let ttml_p = "${base}.ttml"
+        if (std.sys.Fs.exists(ttml_p) catch { _ => false }) {
+            let txt = std.sys.Fs.read_text(ttml_p) catch { _ => "" }
+            if !txt.is_empty() {
+                let doc = parse_ttml(song_id, txt, "Local TTML (Word-Sync)")
+                if !doc.lines.is_empty() { return doc }
+            }
+        }
+        let lrc_p = "${base}.lrc"
+        if (std.sys.Fs.exists(lrc_p) catch { _ => false }) {
+            let txt = std.sys.Fs.read_text(lrc_p) catch { _ => "" }
+            if !txt.is_empty() {
+                let lines = inject_instrumental_breaks(parse_lrc(txt))
+                if !lines.is_empty() {
+                    return LyricsDoc { song_id: song_id.clone(), synced: true, has_word_sync: true, source: "Local LRC", lines: move lines }
+                }
+            }
+        }
+    }
+
+    let clean_artist = if artist == "YouTube Music" || artist == "Local file" { "" } else { artist }
+
+    // 2. Binimum Apple Music TTML (word-by-word!)
+    if !clean_artist.is_empty() {
+        let bin_doc = fetch_lyrics_binimum(song_id, title, clean_artist, duration_sec)
+        if bin_doc.has_word_sync && !bin_doc.lines.is_empty() { return bin_doc }
+    }
+
+    // 3. BetterLyrics TTML catalogue (word-by-word!)
+    if !clean_artist.is_empty() {
+        let bl_doc = fetch_lyrics_betterlyrics(song_id, title, clean_artist, album, duration_sec)
+        if bl_doc.has_word_sync && !bl_doc.lines.is_empty() { return bl_doc }
+    }
+
+    // 4. LRCLIB (supports 2026 word-synced `lyricsfile` YAML + line-synced LRC + plain)
+    let lrc_doc = fetch_lyrics_lrclib(song_id, title, clean_artist, duration_sec) catch { _ => LyricsDoc { song_id: song_id.clone() } }
+    if lrc_doc.has_word_sync && !lrc_doc.lines.is_empty() { return lrc_doc }
+
+    // 5. BetterLyrics Unison by YouTube videoId
+    if !song_id.is_empty() && !song_id.starts_with("local:") {
+        let uni_doc = fetch_lyrics_unison(song_id)
+        if !uni_doc.lines.is_empty() { return uni_doc }
+    }
+
+    // If LRCLIB returned synced or plain lyrics, prefer them over YTM plain fallback
+    if !lrc_doc.lines.is_empty() { return lrc_doc }
+
+    // 6. YouTube Music official lyrics fallback
+    if !song_id.is_empty() && !song_id.starts_with("local:") {
+        let ytm_txt = fetch_ytm_official_lyrics(song_id, cookie)
+        if !ytm_txt.is_empty() {
+            return LyricsDoc {
+                song_id: song_id.clone()
+                synced: false
+                has_word_sync: false
+                source: "YouTube Music"
+                lines: parse_plain_lyrics(ytm_txt)
+            }
+        }
+    }
+
+    LyricsDoc { song_id: song_id.clone(), synced: false, has_word_sync: false, source: "Unavailable", lines: [] }
+}
+
+/// Fetches word-timed Apple Music TTML from `lyrics-api.binimum.org` (Maple's primary source).
+pub fn fetch_lyrics_binimum(
+    song_id: str,
+    title: str,
+    artist: str,
+    duration_sec: u64,
+) -> LyricsDoc needs { http.Client } {
+    let url = "https://lyrics-api.binimum.org/?"
+    std.url.push_query(mut url, "track", title)
+    url.push("&")
+    std.url.push_query(mut url, "artist", artist)
+    if duration_sec > 0 {
+        url.push("&duration=${duration_sec}")
+    }
+    let ttml_url = try {
+        let req = http.ClientRequest.get(url)
+            .with_header("User-Agent", LYRICS_UA)?
+            .with_timeout(http.ClientTimeout { total_ms: 5_000 })
+        let resp = http.Client.execute(req)?.filter_status_ok()?
+        let c = std.json.Cursor.new(resp.bytes())
+        let res_arr = c.opt_field("results")?
+        let best_u = ""
+        if res_arr is .Some(arr_ro) {
+            let arr = arr_ro
+            while arr.next_elem()? is .Some(el) {
+                let u = el.opt_str("ttml_url")? ?? (el.opt_str("url")? ?? "")
+                if u.starts_with("https://") {
+                    best_u = u
+                    break
+                }
+            }
+        }
+        best_u
+    } catch { _ => "" }
+
+    if ttml_url.is_empty() { return LyricsDoc { song_id: song_id.clone() } }
+    let ttml_txt = try {
+        let req = http.ClientRequest.get(ttml_url)
+            .with_header("User-Agent", LYRICS_UA)?
+            .with_timeout(http.ClientTimeout { total_ms: 6_000 })
+        let resp = http.Client.execute(req)?.filter_status_ok()?
+        resp.text()?
+    } catch { _ => "" }
+
+    if ttml_txt.is_empty() { return LyricsDoc { song_id: song_id.clone() } }
+    parse_ttml(song_id, ttml_txt, "Apple Music TTML (Word-Sync)")
+}
+
+/// Fetches word-timed TTML from `api.betterlyrics.org/getLyrics`.
+pub fn fetch_lyrics_betterlyrics(
+    song_id: str,
+    title: str,
+    artist: str,
+    album: str,
+    duration_sec: u64,
+) -> LyricsDoc needs { http.Client } {
+    let url = "https://api.betterlyrics.org/getLyrics?"
+    std.url.push_query(mut url, "s", title)
+    url.push("&")
+    std.url.push_query(mut url, "a", artist)
+    url.push("&")
+    std.url.push_query(mut url, "al", album)
+    url.push("&d=${duration_sec}")
+    let ttml_txt = try {
+        let req = http.ClientRequest.get(url)
+            .with_header("User-Agent", LYRICS_UA)?
+            .with_timeout(http.ClientTimeout { total_ms: 5_000 })
+        let resp = http.Client.execute(req)?.filter_status_ok()?
+        let c = std.json.Cursor.new(resp.bytes())
+        c.opt_str("ttml")? ?? ""
+    } catch { _ => "" }
+    if ttml_txt.is_empty() { return LyricsDoc { song_id: song_id.clone() } }
+    parse_ttml(song_id, ttml_txt, "BetterLyrics TTML (Word-Sync)")
+}
+
+/// Fetches crowdsourced word-timed TTML from `unison.betterlyrics.org/lyrics?v=<videoId>`.
+pub fn fetch_lyrics_unison(video_id: str) -> LyricsDoc needs { http.Client } {
+    let url = "https://unison.betterlyrics.org/lyrics?"
+    std.url.push_query(mut url, "v", video_id)
+    let ttml_txt = try {
+        let req = http.ClientRequest.get(url)
+            .with_header("User-Agent", LYRICS_UA)?
+            .with_timeout(http.ClientTimeout { total_ms: 5_000 })
+        let resp = http.Client.execute(req)?.filter_status_ok()?
+        let c = std.json.Cursor.new(resp.bytes())
+        c.opt_str("ttml")? ?? (c.opt_str("lyrics")? ?? "")
+    } catch { _ => "" }
+    if ttml_txt.is_empty() { return LyricsDoc { song_id: video_id.clone() } }
+    if ttml_txt.contains("<p ") || ttml_txt.contains("<span ") {
+        parse_ttml(video_id, ttml_txt, "Unison TTML (Word-Sync)")
+    } else {
+        let lines = inject_instrumental_breaks(parse_lrc(ttml_txt))
+        LyricsDoc { song_id: video_id.clone(), synced: !lines.is_empty(), has_word_sync: false, source: "Unison", lines: move lines }
+    }
+}
+
+/// Fetches word-synced (`lyricsfile` YAML) or line-synced (`syncedLyrics` LRC) from LRCLIB.
+pub fn fetch_lyrics_lrclib(
+    song_id: str,
+    title: str,
+    artist: str,
+    duration_sec: u64,
+) -> LyricsDoc needs { http.Client } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let clean_artist = if artist == "YouTube Music" { "" } else { artist }
+    let first = query_lrclib_once(song_id, title, clean_artist, duration_sec)?
+    if !first.lines.is_empty() || clean_artist.is_empty() {
+        return first
+    }
+    query_lrclib_once(song_id, title, "", duration_sec)?
+}
+
+priv fn query_lrclib_once(
+    song_id: str,
+    title: str,
+    artist: str,
+    duration_sec: u64,
+) -> LyricsDoc needs { http.Client } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let url = "https://lrclib.net/api/search?"
+    std.url.push_query(mut url, "track_name", title)
+    if !artist.is_empty() {
+        url.push("&")
+        std.url.push_query(mut url, "artist_name", artist)
+    }
+    let req = http.ClientRequest.get(url)
+        .with_header("User-Agent", LYRICS_UA)?
+        .with_timeout(http.ClientTimeout { total_ms: 8_000 })
+    let resp = http.Client.execute(req)?.filter_status_ok()?
+    let raw = resp.bytes()
+    let c = std.json.Cursor.new(raw)
+
+    let best_lf = ""
+    let best_lf_diff: u64 = 999_999
+    let best_synced = ""
+    let best_diff: u64 = 999_999
+    let best_plain = ""
+
+    while c.next_elem()? is .Some(item) {
+        let dur_f = item.opt_f64("duration")? ?? 0.0
+        let dur_u: u64 = if dur_f > 0.0 { dur_f.to_u64() } else { 0 }
+        let diff: u64 = if duration_sec == 0 {
+            0
+        } else if dur_u >= duration_sec {
+            dur_u - duration_sec
+        } else {
+            duration_sec - dur_u
+        }
+        let has_ws = item.opt_bool("hasWordSync")? ?? false
+        let lf = item.opt_str("lyricsfile")? ?? ""
+        let synced = item.opt_str("syncedLyrics")? ?? ""
+        let plain = item.opt_str("plainLyrics")? ?? ""
+
+        if has_ws && !lf.is_empty() && (best_lf.is_empty() || diff < best_lf_diff) {
+            best_lf = lf
+            best_lf_diff = diff
+        }
+        if !synced.is_empty() && (best_synced.is_empty() || diff < best_diff) {
+            best_synced = synced
+            best_diff = diff
+        }
+        if !plain.is_empty() && best_plain.is_empty() {
+            best_plain = plain
+        }
+    }
+
+    if !best_lf.is_empty() {
+        let parsed = inject_instrumental_breaks(parse_lrclib_lyricsfile(best_lf))
+        if !parsed.is_empty() {
+            return LyricsDoc {
+                song_id: song_id.clone()
+                synced: true
+                has_word_sync: true
+                source: "LRCLIB (Word-Sync)"
+                lines: move parsed
+            }
+        }
+    }
+    if !best_synced.is_empty() {
+        let lines = inject_instrumental_breaks(parse_lrc(best_synced))
+        if !lines.is_empty() {
+            return LyricsDoc {
+                song_id: song_id.clone()
+                synced: true
+                has_word_sync: false
+                source: "LRCLIB (Synced)"
+                lines: move lines
+            }
+        }
+    }
+    if !best_plain.is_empty() {
+        let lines = parse_plain_lyrics(best_plain)
+        return LyricsDoc { song_id: song_id.clone(), synced: false, has_word_sync: false, source: "LRCLIB", lines: move lines }
+    }
+    LyricsDoc { song_id: song_id.clone(), synced: false, has_word_sync: false, source: "None", lines: [] }
+}
+
+/// Parses LRCLIB 2026 `lyricsfile` YAML format with exact millisecond word-level timestamps.
+pub fn parse_lrclib_lyricsfile(yaml: str) -> Vec<LyricLine> {
+    let out: Vec<LyricLine> = []
+    let in_lines = false
+    let in_words = false
+    let cur_text = ""
+    let cur_start: i64 = -1i64
+    let cur_end: i64 = -1i64
+    let cur_words: Vec<LyricWord> = []
+    let has_cur = false
+
+    let w_text = ""
+    let w_start: i64 = -1i64
+    let has_w = false
+
+    for raw_line in yaml.lines() {
+        if raw_line.starts_with("lines:") {
+            in_lines = true
+            continue
+        }
+        if !in_lines { continue }
+        // Stop when top-level `plain:` section starts
+        if !raw_line.is_empty() && !raw_line.starts_with(" ") && !raw_line.starts_with("-") {
+            break
+        }
+
+        if raw_line.starts_with("- text:") {
+            if has_w {
+                cur_words.push(LyricWord { text: w_text.clone(), start_ms: w_start })
+                has_w = false
+            }
+            if has_cur && cur_start >= 0 && !cur_text.is_empty() {
+                out.push(LyricLine {
+                    time_ms: cur_start
+                    end_ms: cur_end
+                    text: cur_text.clone()
+                    words: cur_words.clone()
+                })
+            }
+            cur_text = unquote_yaml(raw_line[7..raw_line.len()].trim())
+            cur_start = -1i64
+            cur_end = -1i64
+            cur_words.clear()
+            has_cur = true
+            in_words = false
+        } else if raw_line.starts_with("  start_ms:") && !in_words {
+            cur_start = std.num.parse_i64(raw_line[11..raw_line.len()].trim()) catch { _ => -1i64 }
+        } else if raw_line.starts_with("  end_ms:") && !in_words {
+            cur_end = std.num.parse_i64(raw_line[9..raw_line.len()].trim()) catch { _ => -1i64 }
+        } else if raw_line.starts_with("  words:") {
+            in_words = true
+        } else if in_words && raw_line.starts_with("  - text:") {
+            if has_w {
+                cur_words.push(LyricWord { text: w_text.clone(), start_ms: w_start })
+            }
+            w_text = unquote_yaml(raw_line[9..raw_line.len()].trim())
+            w_start = cur_start
+            has_w = true
+        } else if in_words && raw_line.starts_with("    start_ms:") {
+            w_start = std.num.parse_i64(raw_line[13..raw_line.len()].trim()) catch { _ => cur_start }
+        } else if in_words && raw_line.starts_with("    end_ms:") {
+            let we = std.num.parse_i64(raw_line[11..raw_line.len()].trim()) catch { _ => -1i64 }
+            if has_w {
+                cur_words.push(LyricWord { text: w_text.clone(), start_ms: w_start, end_ms: we })
+                has_w = false
+            }
+        }
+    }
+
+    if has_w {
+        cur_words.push(LyricWord { text: w_text.clone(), start_ms: w_start })
+    }
+    if has_cur && cur_start >= 0 && !cur_text.is_empty() {
+        out.push(LyricLine {
+            time_ms: cur_start
+            end_ms: cur_end
+            text: cur_text.clone()
+            words: cur_words.clone()
+        })
+    }
+    out
+}
+
+priv fn unquote_yaml(s: str) -> str {
+    if s.len() >= 2 && s.byte(0) == 39u8 && s.byte(s.len() - 1) == 39u8 {
+        let inner = s[1..(s.len() - 1)].clone()
+        return inner.replace("''", "'")
+    }
+    if s.len() >= 2 && s.byte(0) == 34u8 && s.byte(s.len() - 1) == 34u8 {
+        let inner = s[1..(s.len() - 1)].clone()
+        return inner.replace("\\\"", "\"")
+    }
+    s.clone()
+}
+
+/// Parses Apple Music / BetterLyrics / Unison TTML (`<p begin="..." end="..."><span begin="...">word</span></p>`).
+pub fn parse_ttml(song_id: str, xml: str, source: str) -> LyricsDoc {
+    let lines: Vec<LyricLine> = []
+    let any_words = false
+    let pos: u64 = 0
+    while pos < xml.len() {
+        let p_open = xml.find_from("<p ", pos) catch { NotFound => break }
+        let p_gt = xml.find_from(">", p_open) catch { NotFound => break }
+        let p_close = xml.find_from("</p>", p_gt) catch { NotFound => break }
+        let p_attrs = xml[p_open..p_gt]
+        let p_body = xml[(p_gt + 1)..p_close]
+        pos = p_close + 4
+
+        let p_begin = parse_ttml_time_ms(extract_xml_attr(p_attrs, "begin"))
+        let p_end = parse_ttml_time_ms(extract_xml_attr(p_attrs, "end"))
+        if p_begin < 0 { continue }
+
+        let words: Vec<LyricWord> = []
+        let full_text = ""
+        let sp: u64 = 0
+        while sp < p_body.len() {
+            let s_open = p_body.find_from("<span ", sp) catch { NotFound => break }
+            let s_gt = p_body.find_from(">", s_open) catch { NotFound => break }
+            let s_close = p_body.find_from("</span>", s_gt) catch { NotFound => break }
+            let s_attrs = p_body[s_open..s_gt]
+            let w_raw = decode_xml_entities(p_body[(s_gt + 1)..s_close].clone())
+            let sb = parse_ttml_time_ms(extract_xml_attr(s_attrs, "begin"))
+            let se = parse_ttml_time_ms(extract_xml_attr(s_attrs, "end"))
+            sp = s_close + 7
+            if !w_raw.is_empty() {
+                // Preserve trailing whitespace after </span> if present in TTML
+                let trailing_space = if sp < p_body.len() && p_body.byte(sp) == 32u8 { " " } else { "" }
+                let wt = "${w_raw}${trailing_space}"
+                full_text.push(wt)
+                if sb >= 0 {
+                    words.push(LyricWord { text: wt, start_ms: sb, end_ms: se })
+                    any_words = true
+                }
+            }
+        }
+        if full_text.is_empty() {
+            full_text = decode_xml_entities(strip_xml_tags(p_body)).trim()
+        } else {
+            full_text = full_text.trim()
+        }
+        if !full_text.is_empty() {
+            lines.push(LyricLine {
+                time_ms: p_begin
+                end_ms: p_end
+                text: full_text
+                words: move words
+            })
+        }
+    }
+    let final_lines = inject_instrumental_breaks(move lines)
+    LyricsDoc {
+        song_id: song_id.clone()
+        synced: !final_lines.is_empty()
+        has_word_sync: any_words
+        source: source.clone()
+        lines: move final_lines
+    }
+}
+
+priv fn extract_xml_attr(tag: str, attr: str) -> str {
+    let needle = "${attr}=\""
+    let at = tag.find(needle) catch { NotFound => return "" }
+    let start = at + needle.len()
+    let end = tag.find_from("\"", start) catch { NotFound => return "" }
+    tag[start..end].clone()
+}
+
+priv fn decode_xml_entities(s: str) -> str {
+    s.replace("&amp;", "&")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+priv fn strip_xml_tags(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let lt = s.find_from("<", i) catch { NotFound => {
+            out.push(s[i..s.len()])
+            break
+        } }
+        if lt > i { out.push(s[i..lt]) }
+        let gt = s.find_from(">", lt) catch { NotFound => break }
+        i = gt + 1
+    }
+    out
+}
+
+/// Parses TTML timestamps (`1:44.520`, `00:01:44.52`, `104.52s`, `104.52`).
+pub fn parse_ttml_time_ms(raw: str) -> i64 {
+    let t = raw.trim()
+    if t.is_empty() { return -1i64 }
+    let s = if t.ends_with("s") { t[0..(t.len() - 1)].clone() } else { t }
+    let parts = s.split(":")
+    if parts.len() == 3 {
+        let h = std.num.parse_u64(parts[0]) catch { _ => return -1i64 }
+        let m = std.num.parse_u64(parts[1]) catch { _ => return -1i64 }
+        let sec_f = std.num.parse_f64(parts[2]) catch { _ => return -1i64 }
+        ((h * 3600 + m * 60).to_f64() * 1000.0 + sec_f * 1000.0).to_i64()
+    } else if parts.len() == 2 {
+        let m = std.num.parse_u64(parts[0]) catch { _ => return -1i64 }
+        let sec_f = std.num.parse_f64(parts[1]) catch { _ => return -1i64 }
+        (m.to_f64() * 60_000.0 + sec_f * 1000.0).to_i64()
+    } else {
+        let sec_f = std.num.parse_f64(s) catch { _ => return -1i64 }
+        (sec_f * 1000.0).to_i64()
+    }
+}
+
+/// Parses standard LRC timestamps `[mm:ss.xx]` into sorted LyricLines.
+pub fn parse_lrc(lrc_text: str) -> Vec<LyricLine> {
+    let out: Vec<LyricLine> = []
+    for line in lrc_text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() < 8 { continue }
+        if trimmed.byte(0) != 91u8 { continue }
+        let close_pos = trimmed.find("]") catch { NotFound => continue }
+        if close_pos < 5 || close_pos > 12 { continue }
+        let stamp = trimmed[1..close_pos]
+        let ms = parse_lrc_timestamp_ms(stamp)
+        if ms < 0 { continue }
+        let text = if close_pos + 1 < trimmed.len() {
+            trimmed[(close_pos + 1)..trimmed.len()].trim()
+        } else {
+            ""
+        }
+        let is_inst = text.is_empty()
+        out.push(LyricLine {
+            time_ms: ms
+            text: if is_inst { "♪  ♪  ♪" } else { text }
+            is_instrumental: is_inst
+        })
+    }
+    out.sort_by { a, b =>
+        if a.time_ms < b.time_ms { .Less }
+        else if a.time_ms > b.time_ms { .Greater }
+        else { .Equal }
+    }
+    // Fill in end_ms from next line's start timestamp for smooth word interpolation
+    for i in 0..out.len() {
+        if out[i].end_ms < 0 {
+            if i + 1 < out.len() {
+                out[i].end_ms = out[i + 1].time_ms
+            } else {
+                out[i].end_ms = out[i].time_ms + 4000
+            }
+        }
+    }
+    out
+}
+
+/// Inserts `♪  ♪  ♪` instrumental interlude markers on gaps > 5.5 seconds (matching Maple Screenshot 3).
+priv fn inject_instrumental_breaks(move lines: Vec<LyricLine>) -> Vec<LyricLine> {
+    if lines.is_empty() { return lines }
+    let out: Vec<LyricLine> = []
+    if lines[0].time_ms > 5500 && !lines[0].is_instrumental {
+        out.push(LyricLine { time_ms: 0, end_ms: lines[0].time_ms, text: "♪  ♪  ♪", is_instrumental: true })
+    }
+    for i in 0..lines.len() {
+        let cur = lines[i].clone()
+        out.push(cur.clone())
+        if i + 1 < lines.len() {
+            let next_start = lines[i + 1].time_ms
+            let cur_end = if cur.end_ms > cur.time_ms { cur.end_ms } else { cur.time_ms + 3000 }
+            if next_start - cur_end > 5500 && !cur.is_instrumental && !lines[i + 1].is_instrumental {
+                out.push(LyricLine { time_ms: cur_end + 500, end_ms: next_start, text: "♪  ♪  ♪", is_instrumental: true })
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_plain_lyrics(text: str) -> Vec<LyricLine> {
+    let out: Vec<LyricLine> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            out.push(LyricLine { time_ms: -1i64, text: trimmed })
+        }
+    }
+    out
+}
+
+priv fn parse_lrc_timestamp_ms(stamp: str) -> i64 {
+    let colon = stamp.find(":") catch { NotFound => return -1i64 }
+    let min_str = stamp[0..colon]
+    let rest = stamp[(colon + 1)..stamp.len()]
+    let mins = std.num.parse_u64(min_str) catch { _ => return -1i64 }
+    let dot = rest.find(".") catch { NotFound => {
+        let sec = std.num.parse_u64(rest) catch { _ => return -1i64 }
+        return ((mins * 60 + sec) * 1000).to_i64()
+    } }
+    let sec_str = rest[0..dot]
+    let frac_str = rest[(dot + 1)..rest.len()]
+    let sec = std.num.parse_u64(sec_str) catch { _ => return -1i64 }
+    let frac = std.num.parse_u64(frac_str) catch { _ => 0u64 }
+    let frac_ms: u64 = if frac_str.len() == 1 {
+        frac * 100
+    } else if frac_str.len() == 2 {
+        frac * 10
+    } else if frac_str.len() >= 3 {
+        frac
+    } else {
+        0
+    }
+    ((mins * 60 + sec) * 1000 + frac_ms).to_i64()
+}
+
+pub fn active_lyric_index(doc: LyricsDoc, pos_ms: i64) -> Option<u64> {
+    if !doc.synced || doc.lines.is_empty() { return .None }
+    let found: Option<u64> = .None
+    for i in 0..doc.lines.len() {
+        if doc.lines[i].time_ms <= pos_ms + 180 {
+            found = .Some(i)
+        } else {
+            break
+        }
+    }
+    found
+}
+
+/// A single styled text span inside an actively enunciated lyric row (progressive syllable alpha ramp).
+@derive(Show)
+pub struct LyricSpan {
+    pub text: str
+    pub alpha: f32
+}
+
+/// Ensures every word in a LyricLine has valid `[start_ms, end_ms]` bounds so syllable
+/// light-ramps glide smoothly into and across each word rather than popping instantaneously.
+pub fn normalize_line_words(line: LyricLine) -> Vec<LyricWord> {
+    if line.is_instrumental { return [] }
+    if !line.words.is_empty() {
+        let out: Vec<LyricWord> = []
+        let n = line.words.len()
+        let fallback_line_end = if line.end_ms > line.time_ms { line.end_ms } else { line.time_ms + 3600 }
+        for i in 0..n {
+            let w = line.words[i]
+            let s_ms = w.start_ms
+            let e_ms = if w.end_ms > s_ms + 40 {
+                w.end_ms
+            } else if i + 1 < n && line.words[i + 1].start_ms > s_ms {
+                let gap = line.words[i + 1].start_ms - s_ms
+                s_ms + std.num.clamp<i64>(gap, 180, 950)
+            } else {
+                let rem = fallback_line_end - s_ms
+                s_ms + std.num.clamp<i64>(rem, 260, 1100)
+            }
+            out.push(LyricWord { text: w.text.clone(), start_ms: s_ms, end_ms: e_ms })
+        }
+        return out
+    }
+
+    // Synthesize proportional word timestamps for line-synced LRC so EVERY synced song glides smoothly!
+    let dur = if line.end_ms > line.time_ms { line.end_ms - line.time_ms } else { 3200 }
+    let clamped_dur = std.num.clamp<i64>(dur, 800, 7500)
+    let raw_words = line.text.split(" ")
+    if raw_words.is_empty() { return [] }
+    let total_chars: u64 = 0
+    for rw in raw_words { total_chars += std.num.max<u64>(rw.len(), 1) }
+    let out: Vec<LyricWord> = []
+    let cursor_chars: u64 = 0
+    for i in 0..raw_words.len() {
+        let wlen = std.num.max<u64>(raw_words[i].len(), 1)
+        let s_ms = line.time_ms + ((cursor_chars.to_f64() / total_chars.to_f64()) * clamped_dur.to_f64()).to_i64()
+        cursor_chars += wlen
+        let e_ms = line.time_ms + ((cursor_chars.to_f64() / total_chars.to_f64()) * clamped_dur.to_f64()).to_i64()
+        let txt = if i + 1 < raw_words.len() { "${raw_words[i]} " } else { raw_words[i].clone() }
+        out.push(LyricWord { text: txt, start_ms: s_ms, end_ms: std.num.max<i64>(e_ms, s_ms + 160) })
+    }
+    out
+}
+
+/// Wraps a plain lyric line into clean visual lines (~max_chars per line) matching Maple's typography.
+pub fn wrap_lyric_text(text: str, max_chars: u64) -> Vec<str> {
+    let words = text.split(" ")
+    let rows: Vec<str> = []
+    let cur = ""
+    let cur_len: u64 = 0
+    for w in words {
+        if w.is_empty() { continue }
+        let wl = w.len()
+        if cur_len > 0 && cur_len + 1 + wl > max_chars {
+            rows.push(cur.clone())
+            cur = w.clone()
+            cur_len = wl
+        } else {
+            if !cur.is_empty() {
+                cur.push(" ")
+                cur_len += 1
+            }
+            cur.push(w)
+            cur_len += wl
+        }
+    }
+    if !cur.is_empty() { rows.push(cur) }
+    if rows.is_empty() { rows.push(text.clone()) }
+    rows
+}
+
+priv fn smoothstep01(x: f32) -> f32 {
+    let t = std.num.clamp<f32>(x, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn push_coalesced_span(mut row: Vec<LyricSpan>, piece: str, alpha: f32) {
+    if piece.is_empty() { return }
+    // Quantize alpha to 12 smooth steps (0.34 .. 1.00) so adjacent chars share one text node cleanly
+    let q = std.f32.round(alpha * 16.0) / 16.0
+    if !row.is_empty() {
+        let last_ix = row.len() - 1
+        if std.f32.abs(row[last_ix].alpha - q) < 0.01 {
+            row[last_ix].text.push(piece)
+            return
+        }
+    }
+    row.push(LyricSpan { text: piece.clone(), alpha: q })
+}
+
+/// Computes wrapped visual rows of STABLE `LyricSpan`s for the active lyric line!
+/// IMPORTANT (Zero-Flicker Guarantee): Every character in the active line keeps a fixed,
+/// invariant index across the entire duration of the line — NO spans ever merge, split,
+/// mount, or unmount during playback. Only each glyph's `alpha` smoothly glides from
+/// `0.34 -> 1.00`, eliminating all layout jitter and flashing!
+pub fn build_active_syllable_rows(
+    line: LyricLine,
+    pos_ms: i64,
+    max_chars: u64,
+    syllable_fade: bool,
+) -> Vec<Vec<LyricSpan>> {
+    if line.is_instrumental {
+        return [[LyricSpan { text: line.text.clone(), alpha: 0.92 }]]
+    }
+    let words = normalize_line_words(line)
+    if words.is_empty() {
+        return [[LyricSpan { text: line.text.clone(), alpha: 1.0 }]]
+    }
+
+    // Group words into wrapped visual lines of <= max_chars (deterministic, independent of pos_ms!)
+    let grouped: Vec<Vec<LyricWord>> = []
+    let cur_group: Vec<LyricWord> = []
+    let cur_chars: u64 = 0
+    for w in words {
+        let wl = w.text.len()
+        if !cur_group.is_empty() && cur_chars + wl > max_chars {
+            grouped.push(cur_group.clone())
+            cur_group.clear()
+            cur_chars = 0
+        }
+        cur_group.push(w.clone())
+        cur_chars += wl
+    }
+    if !cur_group.is_empty() { grouped.push(move cur_group) }
+
+    let base_dim: f32 = 0.34
+    let lead_ms: i64 = 130i64
+    let out_rows: Vec<Vec<LyricSpan>> = []
+
+    for grp in grouped {
+        let spans: Vec<LyricSpan> = []
+        for w in grp {
+            let dur = std.num.max<i64>(w.end_ms - w.start_ms, 180i64)
+            if !syllable_fade {
+                let a: f32 = if pos_ms + 70 >= w.start_ms { 1.0 } else { base_dim }
+                spans.push(LyricSpan { text: w.text.clone(), alpha: a })
+            } else {
+                // Always emit every UTF-8 character stably so node count/keys NEVER change mid-line!
+                let chars: Vec<str> = []
+                let bi: u64 = 0
+                while bi < w.text.len() {
+                    let dec = std.text.decode_char(w.text, bi)
+                    let nxt = bi + dec.len
+                    chars.push(w.text[bi..nxt].clone())
+                    bi = nxt
+                }
+                let nch = std.num.max<u64>(chars.len(), 1)
+                let total_span = (dur + lead_ms).to_f32()
+                let progress = std.num.clamp<f32>((pos_ms - (w.start_ms - lead_ms)).to_f32() / total_span, 0.0, 1.0)
+                let feather = std.num.max<f32>(0.36, 2.2 / nch.to_f32())
+
+                for ci in 0..chars.len() {
+                    let ch_alpha: f32 = if pos_ms >= w.end_ms + 50 {
+                        1.0
+                    } else if pos_ms <= w.start_ms - lead_ms {
+                        base_dim
+                    } else {
+                        let frac_pos = ci.to_f32() / nch.to_f32()
+                        let local_t = (progress * (1.0 + feather) - frac_pos) / feather
+                        let eased = smoothstep01(local_t)
+                        base_dim + (1.0 - base_dim) * eased
+                    }
+                    spans.push(LyricSpan { text: chars[ci].clone(), alpha: ch_alpha })
+                }
+            }
+        }
+        out_rows.push(move spans)
+    }
+    out_rows
+}
+
+/// Splits the active lyric line into `(lit_prefix, dim_suffix)` at the exact word-by-word timestamp
+/// (retained for unit tests & non-fade fallback).
+pub fn split_active_line_words(line: LyricLine, pos_ms: i64) -> (str, str) {
+    if line.is_instrumental { return (line.text.clone(), "") }
+
+    // 1. True millisecond word-level sync!
+    if !line.words.is_empty() {
+        let lit = ""
+        let dim = ""
+        for w in line.words {
+            if pos_ms + 90 >= w.start_ms {
+                lit.push(w.text)
+            } else {
+                dim.push(w.text)
+            }
+        }
+        return (lit, dim)
+    }
+
+    // 2. Smooth proportional word interpolation for line-synced LRC
+    let dur = if line.end_ms > line.time_ms { line.end_ms - line.time_ms } else { 3500 }
+    let clamped_dur = std.num.clamp<i64>(dur, 800, 8000)
+    let elapsed = std.num.clamp<i64>(pos_ms - line.time_ms, 0, clamped_dur)
+    let frac = elapsed.to_f64() / clamped_dur.to_f64()
+    let words = line.text.split(" ")
+    if words.len() <= 1 { return (line.text.clone(), "") }
+    let lit_count = std.num.clamp<u64>((frac * words.len().to_f64()).to_u64() + 1, 1, words.len())
+    let lit = ""
+    let dim = ""
+    for i in 0..words.len() {
+        if i < lit_count {
+            if !lit.is_empty() { lit.push(" ") }
+            lit.push(words[i])
+        } else {
+            dim.push(" ")
+            dim.push(words[i])
+        }
+    }
+    (lit, dim)
+}
+
+pub fn translate_lyrics_lines(move lines: Vec<LyricLine>) -> Vec<LyricLine> needs { http.Client } {
+    if lines.is_empty() { return lines }
+    let combined = ""
+    let count = std.num.min<u64>(lines.len(), 45)
+    for i in 0..count {
+        if i > 0 { combined.push("\n") }
+        combined.push(lines[i].text)
+    }
+    let url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&"
+    std.url.push_query(mut url, "q", combined)
+    let translated_full = try {
+        let req = http.ClientRequest.get(url)
+            .with_header("User-Agent", "Mozilla/5.0")?
+            .with_timeout(http.ClientTimeout { total_ms: 8_000 })
+        let resp = http.Client.execute(req)?.filter_status_ok()?
+        let c = std.json.Cursor.new(resp.bytes())
+        let outer = c.index(0)?
+        let acc = ""
+        while outer.next_elem()? is .Some(seg) {
+            let piece = seg.index(0)?.as_str()?
+            acc.push(piece)
+        }
+        acc
+    } catch { _ => "" }
+
+    if translated_full.is_empty() { return lines }
+    let tr_lines = translated_full.lines()
+    let out: Vec<LyricLine> = []
+    for i in 0..lines.len() {
+        let tr = if i < tr_lines.len() { tr_lines[i].trim() } else { "" }
+        let final_tr = if tr == lines[i].text { "" } else { tr }
+        out.push(LyricLine {
+            time_ms: lines[i].time_ms
+            end_ms: lines[i].end_ms
+            text: lines[i].text.clone()
+            translation: final_tr
+            words: lines[i].words.clone()
+            is_instrumental: lines[i].is_instrumental
+        })
+    }
+    out
+}
+
+priv fn strip_file_ext(path: str) -> str {
+    let b = std.bytes.of_str(path)
+    let dot: Option<u64> = .None
+    for i in 0..b.len() {
+        if b[i] == 46u8 { dot = .Some(i) }
+    }
+    match dot {
+        .Some(idx) => if idx > 0 { path[0..idx].clone() } else { path.clone() }
+        .None => path.clone()
+    }
+}
+
+test "parse lrclib word-sync yaml and ttml word-by-word split" {
+    let sample_yaml = """
+version: '1.0'
+lines:
+- text: Snap your neck, I'll give you whiplash
+  start_ms: 99830
+  end_ms: 111000
+  words:
+  - text: 'Snap '
+    start_ms: 99830
+  - text: 'your '
+    start_ms: 100110
+  - text: 'neck, '
+    start_ms: 100310
+  - text: 'I''ll '
+    start_ms: 102540
+  - text: 'give '
+    start_ms: 107390
+  - text: 'you '
+    start_ms: 107560
+  - text: whiplash
+    start_ms: 109553
+"""
+    let parsed = parse_lrclib_lyricsfile(sample_yaml)
+    assert parsed.len() == 1
+    assert parsed[0].words.len() == 7
+    let (lit, dim) = split_active_line_words(parsed[0], 104000)
+    assert lit == "Snap your neck, I'll "
+    assert dim == "give you whiplash"
+
+    let ttml = "<tt><body><div><p begin=\"01:40.000\" end=\"01:44.000\"><span begin=\"01:40.000\" end=\"01:41.000\">Hello</span> <span begin=\"01:41.500\" end=\"01:43.000\">world</span></p></div></body></tt>"
+    let tdoc = parse_ttml("x", ttml, "test")
+    assert tdoc.has_word_sync
+    assert tdoc.lines.len() >= 1
+
+    // Verify smooth syllable ramp produces intermediate alphas during word enunciation
+    let srows = build_active_syllable_rows(parsed[0], 107_450, 32, true)
+    assert srows.len() >= 1
+    let saw_mid = false
+    for row in srows {
+        for sp in row {
+            if sp.alpha > 0.36 && sp.alpha < 0.98 { saw_mid = true }
+        }
+    }
+    assert saw_mid
+}

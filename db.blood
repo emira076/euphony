@@ -1,0 +1,677 @@
+namespace innertune
+
+@derive(sql.Row)
+priv struct SongRow {
+    id: str
+    title: str
+    artist: str
+    artist_id: str
+    album: str
+    album_id: str
+    duration_sec: i64
+    thumbnail_url: str
+    liked: i64
+    in_library: i64
+    downloaded: i64
+    local_path: str
+    play_count: i64
+    total_play_ms: i64
+    explicit: i64
+}
+
+@derive(sql.Row)
+priv struct PlaylistRow {
+    id: str
+    name: str
+    song_count: i64
+}
+
+@derive(sql.Row)
+priv struct HistoryRow {
+    id: str
+    title: str
+    artist: str
+    artist_id: str
+    album: str
+    album_id: str
+    duration_sec: i64
+    thumbnail_url: str
+    liked: i64
+    in_library: i64
+    downloaded: i64
+    local_path: str
+    play_count: i64
+    total_play_ms: i64
+    explicit: i64
+    played_at: i64
+}
+
+@derive(sql.Row)
+priv struct StatArtistRow {
+    artist: str
+    plays: i64
+    total_ms: i64
+}
+
+@derive(sql.Row)
+priv struct SettingRow {
+    k: str
+    v: str
+}
+
+@derive(sql.Row)
+priv struct StrRow {
+    val: str
+}
+
+@derive(sql.Row)
+priv struct LyricsCacheRow {
+    lrc_text: str
+    synced: i64
+    source: str
+}
+
+priv fn row_to_song(r: SongRow) -> Song {
+    Song {
+        id: r.id.clone()
+        title: r.title.clone()
+        artist: r.artist.clone()
+        artist_id: r.artist_id.clone()
+        album: r.album.clone()
+        album_id: r.album_id.clone()
+        duration_sec: if r.duration_sec > 0 { r.duration_sec.to_u64() } else { 0 }
+        thumbnail_url: r.thumbnail_url.clone()
+        liked: r.liked != 0
+        in_library: r.in_library != 0
+        downloaded: r.downloaded != 0
+        local_path: r.local_path.clone()
+        play_count: if r.play_count > 0 { r.play_count.to_u64() } else { 0 }
+        total_play_ms: if r.total_play_ms > 0 { r.total_play_ms.to_u64() } else { 0 }
+        explicit: r.explicit != 0
+    }
+}
+
+pub fn db_init_schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("""
+CREATE TABLE IF NOT EXISTS songs (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    artist_id TEXT NOT NULL DEFAULT '',
+    album TEXT NOT NULL DEFAULT '',
+    album_id TEXT NOT NULL DEFAULT '',
+    duration_sec INTEGER NOT NULL DEFAULT 0,
+    thumbnail_url TEXT NOT NULL DEFAULT '',
+    liked INTEGER NOT NULL DEFAULT 0,
+    in_library INTEGER NOT NULL DEFAULT 0,
+    downloaded INTEGER NOT NULL DEFAULT 0,
+    local_path TEXT NOT NULL DEFAULT '',
+    play_count INTEGER NOT NULL DEFAULT 0,
+    total_play_ms INTEGER NOT NULL DEFAULT 0,
+    explicit INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS playlists (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS playlist_songs (
+    playlist_id TEXT NOT NULL,
+    song_id TEXT NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (playlist_id, song_id)
+);
+CREATE TABLE IF NOT EXISTS play_history (
+    hid INTEGER PRIMARY KEY AUTOINCREMENT,
+    song_id TEXT NOT NULL,
+    played_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS search_history (
+    query TEXT PRIMARY KEY,
+    searched_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS lyrics_cache (
+    song_id TEXT PRIMARY KEY,
+    lrc_text TEXT NOT NULL,
+    synced INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS settings (
+    k TEXT PRIMARY KEY,
+    v TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS app_cache (
+    k TEXT PRIMARY KEY,
+    v TEXT NOT NULL
+);
+""")?
+}
+
+pub fn db_upsert_song(s: Song, now_sec: i64) needs { sql.Db } fails { sql.Error } {
+    let dur = s.duration_sec.to_i64()
+    let liked = if s.liked { 1i64 } else { 0i64 }
+    let in_lib = if s.in_library { 1i64 } else { 0i64 }
+    let dl = if s.downloaded { 1i64 } else { 0i64 }
+    let exp = if s.explicit { 1i64 } else { 0i64 }
+    let _ = sql"""
+        INSERT INTO songs(id, title, artist, artist_id, album, album_id, duration_sec, thumbnail_url, liked, in_library, downloaded, local_path, explicit, updated_at)
+        VALUES(${s.id}, ${s.title}, ${s.artist}, ${s.artist_id}, ${s.album}, ${s.album_id}, $dur, ${s.thumbnail_url}, $liked, $in_lib, $dl, ${s.local_path}, $exp, $now_sec)
+        ON CONFLICT(id) DO UPDATE SET
+            title = CASE WHEN excluded.title != '' THEN excluded.title ELSE songs.title END,
+            artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE songs.artist END,
+            artist_id = CASE WHEN excluded.artist_id != '' THEN excluded.artist_id ELSE songs.artist_id END,
+            album = CASE WHEN excluded.album != '' THEN excluded.album ELSE songs.album END,
+            album_id = CASE WHEN excluded.album_id != '' THEN excluded.album_id ELSE songs.album_id END,
+            duration_sec = CASE WHEN excluded.duration_sec > 0 THEN excluded.duration_sec ELSE songs.duration_sec END,
+            thumbnail_url = CASE WHEN excluded.thumbnail_url != '' THEN excluded.thumbnail_url ELSE songs.thumbnail_url END,
+            updated_at = excluded.updated_at
+    """.exec()?
+}
+
+pub fn db_set_liked(song: Song, liked: bool, now_sec: i64) needs { sql.Db } fails { sql.Error } {
+    db_upsert_song(song, now_sec)?
+    let lk = if liked { 1i64 } else { 0i64 }
+    let lib = if liked { 1i64 } else { 0i64 }
+    let _ = sql"UPDATE songs SET liked = $lk, in_library = CASE WHEN $lib = 1 THEN 1 ELSE in_library END, updated_at = $now_sec WHERE id = ${song.id}".exec()?
+}
+
+pub fn db_set_downloaded(song: Song, local_path: str, now_sec: i64) needs { sql.Db } fails { sql.Error } {
+    db_upsert_song(song, now_sec)?
+    let _ = sql"UPDATE songs SET downloaded = 1, in_library = 1, local_path = $local_path, updated_at = $now_sec WHERE id = ${song.id}".exec()?
+}
+
+pub fn db_record_play(song: Song, now_sec: i64) needs { sql.Db } fails { sql.Error } {
+    db_upsert_song(song, now_sec)?
+    let add_ms = if song.duration_sec > 0 { (song.duration_sec * 1000).to_i64() } else { 180_000i64 }
+    let _ = sql"UPDATE songs SET play_count = play_count + 1, total_play_ms = total_play_ms + $add_ms, in_library = 1, updated_at = $now_sec WHERE id = ${song.id}".exec()?
+    let _ = sql"INSERT INTO play_history(song_id, played_at) VALUES(${song.id}, $now_sec)".exec()?
+}
+
+pub fn db_load_library_songs() -> Vec<Song> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT id, title, artist, artist_id, album, album_id, duration_sec, thumbnail_url,
+               liked, in_library, downloaded, local_path, play_count, total_play_ms, explicit
+        FROM songs
+        WHERE in_library = 1 OR liked = 1 OR downloaded = 1 OR play_count > 0
+        ORDER BY updated_at DESC
+        LIMIT 500
+    """.query_as<SongRow>()?
+    let out: Vec<Song> = []
+    for r in rows { out.push(row_to_song(r)) }
+    out
+}
+
+pub fn db_load_history() -> Vec<HistoryEntry> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT s.id, s.title, s.artist, s.artist_id, s.album, s.album_id, s.duration_sec, s.thumbnail_url,
+               s.liked, s.in_library, s.downloaded, s.local_path, s.play_count, s.total_play_ms, s.explicit,
+               h.played_at
+        FROM play_history h
+        JOIN songs s ON s.id = h.song_id
+        ORDER BY h.hid DESC
+        LIMIT 200
+    """.query_as<HistoryRow>()?
+    let out: Vec<HistoryEntry> = []
+    for r in rows {
+        let s = Song {
+            id: r.id.clone()
+            title: r.title.clone()
+            artist: r.artist.clone()
+            artist_id: r.artist_id.clone()
+            album: r.album.clone()
+            album_id: r.album_id.clone()
+            duration_sec: if r.duration_sec > 0 { r.duration_sec.to_u64() } else { 0 }
+            thumbnail_url: r.thumbnail_url.clone()
+            liked: r.liked != 0
+            in_library: r.in_library != 0
+            downloaded: r.downloaded != 0
+            local_path: r.local_path.clone()
+            play_count: if r.play_count > 0 { r.play_count.to_u64() } else { 0 }
+            total_play_ms: if r.total_play_ms > 0 { r.total_play_ms.to_u64() } else { 0 }
+            explicit: r.explicit != 0
+        }
+        out.push(HistoryEntry { song: move s, played_at: r.played_at })
+    }
+    out
+}
+
+pub fn db_clear_history() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM play_history".exec()?
+}
+
+pub fn db_load_stats() -> ListeningStats needs { sql.Db } fails { sql.Error } {
+    let total_plays_i = sql"SELECT COALESCE(SUM(play_count), 0) FROM songs".scalar<i64>()?
+    let total_ms_i = sql"SELECT COALESCE(SUM(total_play_ms), 0) FROM songs".scalar<i64>()?
+    let unique_i = sql"SELECT COUNT(*) FROM songs WHERE play_count > 0".scalar<i64>()?
+
+    let top_rows = sql"""
+        SELECT id, title, artist, artist_id, album, album_id, duration_sec, thumbnail_url,
+               liked, in_library, downloaded, local_path, play_count, total_play_ms, explicit
+        FROM songs
+        WHERE play_count > 0
+        ORDER BY play_count DESC, total_play_ms DESC
+        LIMIT 20
+    """.query_as<SongRow>()?
+    let top_songs: Vec<Song> = []
+    for r in top_rows { top_songs.push(row_to_song(r)) }
+
+    let artist_rows = sql"""
+        SELECT artist, SUM(play_count) AS plays, SUM(total_play_ms) AS total_ms
+        FROM songs
+        WHERE play_count > 0 AND artist != ''
+        GROUP BY artist
+        ORDER BY plays DESC, total_ms DESC
+        LIMIT 15
+    """.query_as<StatArtistRow>()?
+    let top_artists: Vec<StatArtist> = []
+    for a in artist_rows {
+        top_artists.push(StatArtist {
+            name: a.artist.clone()
+            play_count: if a.plays > 0 { a.plays.to_u64() } else { 0 }
+            total_ms: if a.total_ms > 0 { a.total_ms.to_u64() } else { 0 }
+        })
+    }
+
+    ListeningStats {
+        total_plays: if total_plays_i > 0 { total_plays_i.to_u64() } else { 0 }
+        total_ms: if total_ms_i > 0 { total_ms_i.to_u64() } else { 0 }
+        unique_songs: if unique_i > 0 { unique_i.to_u64() } else { 0 }
+        top_songs: move top_songs
+        top_artists: move top_artists
+    }
+}
+
+pub fn db_create_playlist(id: str, name: str, now_sec: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT OR REPLACE INTO playlists(id, name, created_at) VALUES($id, $name, $now_sec)".exec()?
+}
+
+pub fn db_delete_playlist(id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM playlist_songs WHERE playlist_id = $id".exec()?
+    let _ = sql"DELETE FROM playlists WHERE id = $id".exec()?
+}
+
+pub fn db_add_to_playlist(playlist_id: str, song: Song, now_sec: i64) needs { sql.Db } fails { sql.Error } {
+    db_upsert_song(song, now_sec)?
+    let pos = sql"SELECT COALESCE(MAX(position), 0) + 1 FROM playlist_songs WHERE playlist_id = $playlist_id".scalar<i64>()?
+    let _ = sql"INSERT OR IGNORE INTO playlist_songs(playlist_id, song_id, position) VALUES($playlist_id, ${song.id}, $pos)".exec()?
+}
+
+pub fn db_remove_from_playlist(playlist_id: str, song_id: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM playlist_songs WHERE playlist_id = $playlist_id AND song_id = $song_id".exec()?
+}
+
+pub fn db_load_playlists() -> Vec<PlaylistSummary> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT p.id, p.name, COUNT(ps.song_id) AS song_count
+        FROM playlists p
+        LEFT JOIN playlist_songs ps ON ps.playlist_id = p.id
+        GROUP BY p.id, p.name
+        ORDER BY p.created_at DESC
+    """.query_as<PlaylistRow>()?
+    let out: Vec<PlaylistSummary> = []
+    for r in rows {
+        out.push(PlaylistSummary {
+            id: r.id.clone()
+            title: r.name.clone()
+            author: "Local Playlist"
+            song_count: "${r.song_count} songs"
+            is_local: true
+        })
+    }
+    out
+}
+
+pub fn db_load_playlist_songs(playlist_id: str) -> Vec<Song> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT s.id, s.title, s.artist, s.artist_id, s.album, s.album_id, s.duration_sec, s.thumbnail_url,
+               s.liked, s.in_library, s.downloaded, s.local_path, s.play_count, s.total_play_ms, s.explicit
+        FROM playlist_songs ps
+        JOIN songs s ON s.id = ps.song_id
+        WHERE ps.playlist_id = $playlist_id
+        ORDER BY ps.position ASC
+    """.query_as<SongRow>()?
+    let out: Vec<Song> = []
+    for r in rows { out.push(row_to_song(r)) }
+    out
+}
+
+pub fn db_save_search_query(query: str, now_sec: i64) needs { sql.Db } fails { sql.Error } {
+    let q = query.trim()
+    if q.is_empty() { return }
+    let _ = sql"INSERT OR REPLACE INTO search_history(query, searched_at) VALUES($q, $now_sec)".exec()?
+}
+
+pub fn db_load_search_history() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT query AS val FROM search_history ORDER BY searched_at DESC LIMIT 12".query_as<StrRow>()?
+    let out: Vec<str> = []
+    for r in rows { out.push(r.val.clone()) }
+    out
+}
+
+pub fn db_save_setting(k: str, v: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT OR REPLACE INTO settings(k, v) VALUES($k, $v)".exec()?
+}
+
+pub fn db_load_settings() -> AppSettings needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT k, v FROM settings".query_as<SettingRow>()?
+    let s = AppSettings {}
+    for r in rows {
+        if r.k == "theme" {
+            if r.v == "nord" { s.theme = .Nord }
+            else if r.v == "gruvbox" { s.theme = .Gruvbox }
+            else if r.v == "rose_pine" { s.theme = .RosePine }
+            else if r.v == "solarized" { s.theme = .Solarized }
+            else if r.v == "catppuccin" { s.theme = .CatppuccinMocha }
+            else if r.v == "light" { s.theme = .Light }
+            else { s.theme = .MapleDark }
+        } else if r.k == "dynamic_theme" { s.dynamic_theme = r.v == "1" }
+        else if r.k == "show_queue_sidebar" { s.show_queue_sidebar = r.v == "1" }
+        else if r.k == "page_width" { s.page_width = if r.v == "wide" { .Wide } else { .Centered } }
+        else if r.k == "translucent_player" { s.translucent_player = r.v == "1" }
+        else if r.k == "reduce_motion" { s.reduce_motion = r.v == "1" }
+        else if r.k == "lyrics_font_scale" { s.lyrics_font_scale = (std.num.parse_f64(r.v) catch { _ => 1.0 }).to_f32() }
+        else if r.k == "startup_screen" {
+            if r.v == "explore" { s.startup_screen = .Explore }
+            else if r.v == "library" { s.startup_screen = .Library }
+            else if r.v == "history" { s.startup_screen = .History }
+            else { s.startup_screen = .Home }
+        }
+        else if r.k == "gapless_playback" { s.gapless_playback = r.v == "1" }
+        else if r.k == "skip_silence" { s.skip_silence = r.v == "1" }
+        else if r.k == "normalize_audio" { s.normalize_audio = r.v == "1" }
+        else if r.k == "tempo" { s.tempo = (std.num.parse_f64(r.v) catch { _ => 1.0 }).to_f32() }
+        else if r.k == "pitch" { s.pitch = (std.num.parse_f64(r.v) catch { _ => 0.0 }).to_f32() }
+        else if r.k == "volume" { s.volume = (std.num.parse_f64(r.v) catch { _ => 0.85 }).to_f32() }
+        else if r.k == "eq_preset" {
+            if r.v == "bass_boost" { s.eq_preset = .BassBoost }
+            else if r.v == "vocal" { s.eq_preset = .Vocal }
+            else if r.v == "rock" { s.eq_preset = .Rock }
+            else if r.v == "electronic" { s.eq_preset = .Electronic }
+            else if r.v == "jazz" { s.eq_preset = .Jazz }
+            else if r.v == "acoustic" { s.eq_preset = .Acoustic }
+            else { s.eq_preset = .Flat }
+        }
+        else if r.k == "eq_bass_db" { s.eq_bass_db = (std.num.parse_f64(r.v) catch { _ => 0.0 }).to_f32() }
+        else if r.k == "eq_treble_db" { s.eq_treble_db = (std.num.parse_f64(r.v) catch { _ => 0.0 }).to_f32() }
+        else if r.k == "buffer_frames" { s.buffer_frames = std.num.parse_u64(r.v) catch { _ => 1024 } }
+        else if r.k == "lyrics_enabled" { s.lyrics_enabled = r.v == "1" }
+        else if r.k == "lyrics_syllable_fade" { s.lyrics_syllable_fade = r.v == "1" }
+        else if r.k == "auto_translate_lyrics" { s.auto_translate_lyrics = r.v == "1" }
+        else if r.k == "auto_radio" { s.auto_radio = r.v == "1" }
+        else if r.k == "compact_mode" { s.compact_mode = r.v == "1" }
+        else if r.k == "discord_enabled" { s.discord_enabled = r.v == "1" }
+        else if r.k == "discord_client_id" { s.discord_client_id = r.v.clone() }
+        else if r.k == "discord_display_mode" {
+            if r.v == "artist" { s.discord_display_mode = .ArtistName }
+            else if r.v == "app" { s.discord_display_mode = .AppName }
+            else { s.discord_display_mode = .TrackName }
+        }
+        else if r.k == "discord_details_tpl" { s.discord_details_tpl = r.v.clone() }
+        else if r.k == "discord_state_tpl" { s.discord_state_tpl = r.v.clone() }
+        else if r.k == "discord_large_text_tpl" { s.discord_large_text_tpl = r.v.clone() }
+        else if r.k == "discord_show_art" { s.discord_show_art = r.v == "1" }
+        else if r.k == "discord_show_timestamps" { s.discord_show_timestamps = r.v == "1" }
+        else if r.k == "discord_show_button" { s.discord_show_button = r.v == "1" }
+        else if r.k == "discord_button_label" { s.discord_button_label = r.v.clone() }
+        else if r.k == "discord_show_paused" { s.discord_show_paused = r.v == "1" }
+        else if r.k == "cookie" { s.cookie = r.v.clone() }
+        else if r.k == "local_music_dir" { s.local_music_dir = r.v.clone() }
+        else if r.k == "audio_quality" {
+            if r.v == "low" { s.audio_quality = .Low }
+            else if r.v == "medium" { s.audio_quality = .Medium }
+            else { s.audio_quality = .High }
+        }
+    }
+    s
+}
+
+pub fn db_save_all_settings(s: AppSettings) needs { sql.Db } fails { sql.Error } {
+    let tm = match s.theme {
+        .MapleDark => "maple_dark"
+        .Nord => "nord"
+        .Gruvbox => "gruvbox"
+        .RosePine => "rose_pine"
+        .Solarized => "solarized"
+        .CatppuccinMocha => "catppuccin"
+        .Light => "light"
+    }
+    let aq = match s.audio_quality { .High => "high", .Medium => "medium", .Low => "low" }
+    let eqp = match s.eq_preset {
+        .Flat => "flat"
+        .BassBoost => "bass_boost"
+        .Vocal => "vocal"
+        .Rock => "rock"
+        .Electronic => "electronic"
+        .Jazz => "jazz"
+        .Acoustic => "acoustic"
+    }
+    let st_scr = match s.startup_screen {
+        .Explore => "explore"
+        .Library => "library"
+        .History => "history"
+        _ => "home"
+    }
+    let ddm = match s.discord_display_mode {
+        .ArtistName => "artist"
+        .AppName => "app"
+        .TrackName => "track"
+    }
+    db_save_setting("theme", tm)?
+    db_save_setting("dynamic_theme", if s.dynamic_theme { "1" } else { "0" })?
+    db_save_setting("show_queue_sidebar", if s.show_queue_sidebar { "1" } else { "0" })?
+    db_save_setting("page_width", if s.page_width == .Wide { "wide" } else { "centered" })?
+    db_save_setting("translucent_player", if s.translucent_player { "1" } else { "0" })?
+    db_save_setting("reduce_motion", if s.reduce_motion { "1" } else { "0" })?
+    db_save_setting("lyrics_font_scale", "${s.lyrics_font_scale}")?
+    db_save_setting("startup_screen", st_scr)?
+    db_save_setting("gapless_playback", if s.gapless_playback { "1" } else { "0" })?
+    db_save_setting("skip_silence", if s.skip_silence { "1" } else { "0" })?
+    db_save_setting("normalize_audio", if s.normalize_audio { "1" } else { "0" })?
+    db_save_setting("tempo", "${s.tempo}")?
+    db_save_setting("pitch", "${s.pitch}")?
+    db_save_setting("volume", "${s.volume}")?
+    db_save_setting("eq_preset", eqp)?
+    db_save_setting("eq_bass_db", "${s.eq_bass_db}")?
+    db_save_setting("eq_treble_db", "${s.eq_treble_db}")?
+    db_save_setting("buffer_frames", "${s.buffer_frames}")?
+    db_save_setting("lyrics_enabled", if s.lyrics_enabled { "1" } else { "0" })?
+    db_save_setting("lyrics_syllable_fade", if s.lyrics_syllable_fade { "1" } else { "0" })?
+    db_save_setting("auto_translate_lyrics", if s.auto_translate_lyrics { "1" } else { "0" })?
+    db_save_setting("auto_radio", if s.auto_radio { "1" } else { "0" })?
+    db_save_setting("compact_mode", if s.compact_mode { "1" } else { "0" })?
+    db_save_setting("audio_quality", aq)?
+    db_save_setting("discord_enabled", if s.discord_enabled { "1" } else { "0" })?
+    db_save_setting("discord_client_id", s.discord_client_id)?
+    db_save_setting("discord_display_mode", ddm)?
+    db_save_setting("discord_details_tpl", s.discord_details_tpl)?
+    db_save_setting("discord_state_tpl", s.discord_state_tpl)?
+    db_save_setting("discord_large_text_tpl", s.discord_large_text_tpl)?
+    db_save_setting("discord_show_art", if s.discord_show_art { "1" } else { "0" })?
+    db_save_setting("discord_show_timestamps", if s.discord_show_timestamps { "1" } else { "0" })?
+    db_save_setting("discord_show_button", if s.discord_show_button { "1" } else { "0" })?
+    db_save_setting("discord_button_label", s.discord_button_label)?
+    db_save_setting("discord_show_paused", if s.discord_show_paused { "1" } else { "0" })?
+    db_save_setting("cookie", s.cookie)?
+    db_save_setting("local_music_dir", s.local_music_dir)?
+}
+
+pub fn db_save_cache(k: str, v: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT OR REPLACE INTO app_cache(k, v) VALUES($k, $v)".exec()?
+}
+
+pub fn db_load_cache(k: str) -> str needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT v AS val FROM app_cache WHERE k = $k LIMIT 1".query_as<StrRow>()?
+    if rows.is_empty() { "" } else { rows[0].val.clone() }
+}
+
+priv fn esc_field(s: str) -> str {
+    s.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+}
+
+/// Fast, zero-overhead snapshot serializer for instant Frame-1 boot (just like Maple's state.sqlite!).
+pub fn serialize_account_cache(acc: AccountInfo) -> str {
+    let flag = if acc.signed_in { "1" } else { "0" }
+    "${flag}\t${esc_field(acc.name)}\t${esc_field(acc.handle)}\t${esc_field(acc.avatar_url)}"
+}
+
+pub fn deserialize_account_cache(raw: str) -> AccountInfo {
+    if raw.is_empty() { return AccountInfo {} }
+    let parts = raw.split("\t")
+    if parts.len() < 4 { return AccountInfo {} }
+    AccountInfo {
+        signed_in: parts[0] == "1"
+        name: parts[1].clone()
+        handle: parts[2].clone()
+        avatar_url: parts[3].clone()
+    }
+}
+
+pub fn serialize_playlists_cache(pls: [PlaylistSummary]) -> str {
+    let out = ""
+    let lim = std.num.min<u64>(pls.len(), 32)
+    for i in 0..lim {
+        let p = pls[i]
+        if i > 0 { out.push("\n") }
+        out.push("${esc_field(p.id)}\t${esc_field(p.title)}\t${esc_field(p.author)}\t${esc_field(p.song_count)}\t${esc_field(p.thumbnail_url)}")
+    }
+    out
+}
+
+pub fn deserialize_playlists_cache(raw: str) -> Vec<PlaylistSummary> {
+    let out: Vec<PlaylistSummary> = []
+    if raw.is_empty() { return out }
+    for line in raw.lines() {
+        let parts = line.split("\t")
+        if parts.len() >= 5 && !parts[0].is_empty() {
+            out.push(PlaylistSummary {
+                id: parts[0].clone()
+                title: parts[1].clone()
+                author: parts[2].clone()
+                song_count: parts[3].clone()
+                thumbnail_url: parts[4].clone()
+                is_local: false
+            })
+        }
+    }
+    out
+}
+
+pub fn serialize_home_cache(sections: [HomeSection]) -> str {
+    let out = ""
+    let max_s = std.num.min<u64>(sections.len(), 6)
+    for si in 0..max_s {
+        let sec = sections[si]
+        if !out.is_empty() { out.push("\n") }
+        out.push("S\t${esc_field(sec.title)}")
+        let max_i = std.num.min<u64>(sec.items.len(), 16)
+        for ii in 0..max_i {
+            match sec.items[ii] {
+                .Track { song } => {
+                    out.push("\nT\t${esc_field(song.id)}\t${esc_field(song.title)}\t${esc_field(song.artist)}\t${esc_field(song.album)}\t${song.duration_sec}\t${esc_field(song.thumbnail_url)}\t${esc_field(song.artist_id)}")
+                }
+                .Album { album } => {
+                    out.push("\nA\t${esc_field(album.browse_id)}\t${esc_field(album.title)}\t${esc_field(album.artist)}\t${esc_field(album.year)}\t${esc_field(album.thumbnail_url)}")
+                }
+                .Artist { artist } => {
+                    out.push("\nR\t${esc_field(artist.browse_id)}\t${esc_field(artist.name)}\t${esc_field(artist.subscribers)}\t${esc_field(artist.thumbnail_url)}")
+                }
+                .Playlist { playlist } => {
+                    out.push("\nP\t${esc_field(playlist.id)}\t${esc_field(playlist.title)}\t${esc_field(playlist.author)}\t${esc_field(playlist.song_count)}\t${esc_field(playlist.thumbnail_url)}")
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn deserialize_home_cache(raw: str) -> Vec<HomeSection> {
+    let out: Vec<HomeSection> = []
+    if raw.is_empty() { return out }
+    let cur_title = ""
+    let cur_items: Vec<HomeItem> = []
+    let has_cur = false
+    for line in raw.lines() {
+        let parts = line.split("\t")
+        if parts.len() < 2 { continue }
+        if parts[0] == "S" {
+            if has_cur && !cur_items.is_empty() {
+                out.push(HomeSection { title: cur_title.clone(), items: cur_items.clone() })
+            }
+            cur_title = parts[1].clone()
+            cur_items.clear()
+            has_cur = true
+        } else if has_cur && parts[0] == "T" && parts.len() >= 8 {
+            let dur = std.num.parse_u64(parts[5]) catch { _ => 0u64 }
+            cur_items.push(.Track { song: Song {
+                id: parts[1].clone()
+                title: parts[2].clone()
+                artist: parts[3].clone()
+                album: parts[4].clone()
+                duration_sec: dur
+                thumbnail_url: parts[6].clone()
+                artist_id: parts[7].clone()
+            } })
+        } else if has_cur && parts[0] == "A" && parts.len() >= 6 {
+            cur_items.push(.Album { album: AlbumSummary {
+                browse_id: parts[1].clone()
+                title: parts[2].clone()
+                artist: parts[3].clone()
+                year: parts[4].clone()
+                thumbnail_url: parts[5].clone()
+            } })
+        } else if has_cur && parts[0] == "R" && parts.len() >= 5 {
+            cur_items.push(.Artist { artist: ArtistSummary {
+                browse_id: parts[1].clone()
+                name: parts[2].clone()
+                subscribers: parts[3].clone()
+                thumbnail_url: parts[4].clone()
+            } })
+        } else if has_cur && parts[0] == "P" && parts.len() >= 6 {
+            cur_items.push(.Playlist { playlist: PlaylistSummary {
+                id: parts[1].clone()
+                title: parts[2].clone()
+                author: parts[3].clone()
+                song_count: parts[4].clone()
+                thumbnail_url: parts[5].clone()
+            } })
+        }
+    }
+    if has_cur && !cur_items.is_empty() {
+        out.push(HomeSection { title: cur_title, items: move cur_items })
+    }
+    out
+}
+
+test "sqlite library, playlists, history, and stats roundtrip" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        db_init_schema()?
+        let s1 = Song { id: "dQw4w9WgXcQ", title: "Into the Night", artist: "YOASOBI", duration_sec: 263 }
+        db_record_play(s1, 1000)?
+        db_set_liked(s1, true, 1001)?
+        let lib = db_load_library_songs()?
+        assert lib.len() == 1
+        assert lib[0].liked
+        assert lib[0].play_count == 1
+        let stats = db_load_stats()?
+        assert stats.total_plays == 1
+        assert stats.top_artists.len() == 1
+        db_create_playlist("pl_1", "Late Night Vibes", 1002)?
+        db_add_to_playlist("pl_1", s1, 1003)?
+        let pls = db_load_playlists()?
+        assert pls.len() == 1
+        let psongs = db_load_playlist_songs("pl_1")?
+        assert psongs.len() == 1
+
+        // Instant-boot snapshot cache roundtrip
+        let acc = AccountInfo { signed_in: true, name: "Alex", handle: "@alex", avatar_url: "https://example.com/a.jpg" }
+        db_save_cache("account", serialize_account_cache(acc))?
+        let acc2 = deserialize_account_cache(db_load_cache("account")?)
+        assert acc2.signed_in && acc2.name == "Alex"
+
+        let hsec: Vec<HomeSection> = [HomeSection { title: "Quick picks", items: [.Track { song: s1.clone() }] }]
+        db_save_cache("home_sections", serialize_home_cache(hsec.view_of()))?
+        let hsec2 = deserialize_home_cache(db_load_cache("home_sections")?)
+        assert hsec2.len() == 1 && hsec2[0].title == "Quick picks" && hsec2[0].items.len() == 1
+    }
+}

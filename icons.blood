@@ -1,0 +1,353 @@
+namespace innertune
+
+priv fn st_round(ink: ui.Color, w: f32) -> ui.canvas.StrokeStyle {
+    // Slightly bolder, crisper minimum stroke weight so all icons feel pronounced at every DPI
+    let eff_w = std.num.max<f32>(w * 1.16, 1.65)
+    ui.canvas.StrokeStyle { width: eff_w, ink, caps: ui.CAP_ROUND }
+}
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(x, y)
+}
+
+pub fn icon_play<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        c.tri_solid(pt(s * 0.30, s * 0.20), pt(s * 0.80, s * 0.50), pt(s * 0.30, s * 0.80), ink, 0u32)
+    }
+}
+
+pub fn icon_pause<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.16)
+        c.line(pt(s * 0.35, s * 0.24), pt(s * 0.35, s * 0.76), st)
+        c.line(pt(s * 0.65, s * 0.24), pt(s * 0.65, s * 0.76), st)
+    }
+}
+
+pub fn icon_next<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        c.tri_solid(pt(s * 0.22, s * 0.24), pt(s * 0.62, s * 0.50), pt(s * 0.22, s * 0.76), ink, 0u32)
+        c.line(pt(s * 0.74, s * 0.25), pt(s * 0.74, s * 0.75), st_round(ink, s * 0.10))
+    }
+}
+
+pub fn icon_prev<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        c.line(pt(s * 0.26, s * 0.25), pt(s * 0.26, s * 0.75), st_round(ink, s * 0.10))
+        c.tri_solid(pt(s * 0.78, s * 0.24), pt(s * 0.38, s * 0.50), pt(s * 0.78, s * 0.76), ink, 0u32)
+    }
+}
+
+pub fn icon_heart<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color, filled: bool) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.09)
+        if filled {
+            c.tri_solid(pt(s * 0.14, s * 0.42), pt(s * 0.86, s * 0.42), pt(s * 0.50, s * 0.85), ink, 0u32)
+            c.tri_solid(pt(s * 0.14, s * 0.42), pt(s * 0.32, s * 0.20), pt(s * 0.50, s * 0.42), ink, 0u32)
+            c.tri_solid(pt(s * 0.50, s * 0.42), pt(s * 0.68, s * 0.20), pt(s * 0.86, s * 0.42), ink, 0u32)
+            c.line(pt(s * 0.31, s * 0.35), pt(s * 0.35, s * 0.35), st_round(ink, s * 0.25))
+            c.line(pt(s * 0.65, s * 0.35), pt(s * 0.69, s * 0.35), st_round(ink, s * 0.25))
+        } else {
+            c.arc(pt(s * 0.35, s * 0.38), s * 0.16, 2.7, 6.28, st)
+            c.arc(pt(s * 0.65, s * 0.38), s * 0.16, 3.14, 6.7, st)
+            c.line(pt(s * 0.20, s * 0.46), pt(s * 0.50, s * 0.80), st)
+            c.line(pt(s * 0.80, s * 0.46), pt(s * 0.50, s * 0.80), st)
+        }
+    }
+}
+
+pub fn icon_search<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.095)
+        c.arc(pt(s * 0.44, s * 0.44), s * 0.23, 0.0, 6.283, st)
+        c.line(pt(s * 0.61, s * 0.61), pt(s * 0.82, s * 0.82), st)
+    }
+}
+
+pub fn icon_settings<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.09)
+        c.arc(pt(s * 0.50, s * 0.50), s * 0.15, 0.0, 6.283, st)
+        c.arc(pt(s * 0.50, s * 0.50), s * 0.31, 0.0, 6.283, st_round(ink, s * 0.075))
+        c.line(pt(s * 0.50, s * 0.10), pt(s * 0.50, s * 0.20), st)
+        c.line(pt(s * 0.50, s * 0.80), pt(s * 0.50, s * 0.90), st)
+        c.line(pt(s * 0.10, s * 0.50), pt(s * 0.20, s * 0.50), st)
+        c.line(pt(s * 0.80, s * 0.50), pt(s * 0.90, s * 0.50), st)
+    }
+}
+
+pub fn icon_chevron_left<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.10)
+        c.line(pt(s * 0.62, s * 0.24), pt(s * 0.36, s * 0.50), st)
+        c.line(pt(s * 0.36, s * 0.50), pt(s * 0.62, s * 0.76), st)
+    }
+}
+
+pub fn icon_chevron_right<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.10)
+        c.line(pt(s * 0.38, s * 0.24), pt(s * 0.64, s * 0.50), st)
+        c.line(pt(s * 0.64, s * 0.50), pt(s * 0.38, s * 0.76), st)
+    }
+}
+
+pub fn icon_home<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.09)
+        c.line(pt(s * 0.18, s * 0.48), pt(s * 0.50, s * 0.20), st)
+        c.line(pt(s * 0.50, s * 0.20), pt(s * 0.82, s * 0.48), st)
+        c.line(pt(s * 0.26, s * 0.44), pt(s * 0.26, s * 0.80), st)
+        c.line(pt(s * 0.74, s * 0.44), pt(s * 0.74, s * 0.80), st)
+        c.line(pt(s * 0.26, s * 0.80), pt(s * 0.74, s * 0.80), st)
+    }
+}
+
+pub fn icon_explore<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.085)
+        c.arc(pt(s * 0.50, s * 0.50), s * 0.34, 0.0, 6.283, st)
+        c.line(pt(s * 0.38, s * 0.62), pt(s * 0.62, s * 0.38), st)
+        c.line(pt(s * 0.46, s * 0.46), pt(s * 0.54, s * 0.54), st)
+    }
+}
+
+pub fn icon_library<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.09)
+        c.line(pt(s * 0.24, s * 0.22), pt(s * 0.24, s * 0.78), st)
+        c.line(pt(s * 0.46, s * 0.22), pt(s * 0.46, s * 0.78), st)
+        c.line(pt(s * 0.66, s * 0.24), pt(s * 0.78, s * 0.78), st)
+    }
+}
+
+pub fn icon_computer<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.085)
+        c.line(pt(s * 0.18, s * 0.24), pt(s * 0.82, s * 0.24), st)
+        c.line(pt(s * 0.82, s * 0.24), pt(s * 0.82, s * 0.66), st)
+        c.line(pt(s * 0.82, s * 0.66), pt(s * 0.18, s * 0.66), st)
+        c.line(pt(s * 0.18, s * 0.66), pt(s * 0.18, s * 0.24), st)
+        c.line(pt(s * 0.50, s * 0.66), pt(s * 0.50, s * 0.80), st)
+        c.line(pt(s * 0.34, s * 0.80), pt(s * 0.66, s * 0.80), st)
+    }
+}
+
+pub fn icon_pin<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.085)
+        c.line(pt(s * 0.34, s * 0.22), pt(s * 0.66, s * 0.22), st)
+        c.line(pt(s * 0.40, s * 0.22), pt(s * 0.34, s * 0.54), st)
+        c.line(pt(s * 0.60, s * 0.22), pt(s * 0.66, s * 0.54), st)
+        c.line(pt(s * 0.28, s * 0.54), pt(s * 0.72, s * 0.54), st)
+        c.line(pt(s * 0.50, s * 0.54), pt(s * 0.50, s * 0.84), st)
+    }
+}
+
+pub fn icon_music_note<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.09)
+        c.line(pt(s * 0.46, s * 0.22), pt(s * 0.46, s * 0.72), st)
+        c.line(pt(s * 0.46, s * 0.22), pt(s * 0.74, s * 0.28), st_round(ink, s * 0.11))
+        c.arc(pt(s * 0.36, s * 0.72), s * 0.11, 0.0, 6.283, st_round(ink, s * 0.12))
+    }
+}
+
+pub fn icon_playlist<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.09)
+        c.line(pt(s * 0.18, s * 0.30), pt(s * 0.76, s * 0.30), st)
+        c.line(pt(s * 0.18, s * 0.52), pt(s * 0.76, s * 0.52), st)
+        c.line(pt(s * 0.18, s * 0.74), pt(s * 0.52, s * 0.74), st)
+        c.tri_solid(pt(s * 0.64, s * 0.62), pt(s * 0.84, s * 0.74), pt(s * 0.64, s * 0.86), ink, 0u32)
+    }
+}
+
+pub fn icon_history<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.088)
+        c.arc(pt(s * 0.50, s * 0.50), s * 0.32, 0.3, 5.9, st)
+        c.line(pt(s * 0.50, s * 0.32), pt(s * 0.50, s * 0.52), st)
+        c.line(pt(s * 0.50, s * 0.52), pt(s * 0.66, s * 0.60), st)
+    }
+}
+
+pub fn icon_shuffle<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.09)
+        c.line(pt(s * 0.18, s * 0.30), pt(s * 0.80, s * 0.72), st)
+        c.line(pt(s * 0.18, s * 0.72), pt(s * 0.80, s * 0.30), st)
+        c.line(pt(s * 0.68, s * 0.24), pt(s * 0.82, s * 0.30), st)
+        c.line(pt(s * 0.68, s * 0.78), pt(s * 0.82, s * 0.72), st)
+    }
+}
+
+pub fn icon_repeat<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color, one: bool) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.09)
+        c.line(pt(s * 0.22, s * 0.30), pt(s * 0.78, s * 0.30), st)
+        c.line(pt(s * 0.78, s * 0.30), pt(s * 0.78, s * 0.54), st)
+        c.line(pt(s * 0.78, s * 0.70), pt(s * 0.22, s * 0.70), st)
+        c.line(pt(s * 0.22, s * 0.70), pt(s * 0.22, s * 0.46), st)
+        if one {
+            c.line(pt(s * 0.50, s * 0.40), pt(s * 0.50, s * 0.60), st_round(ink, s * 0.10))
+        }
+    }
+}
+
+pub fn icon_radio<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.085)
+        c.arc(pt(s * 0.50, s * 0.50), s * 0.07, 0.0, 6.283, st_round(ink, s * 0.12))
+        c.arc(pt(s * 0.50, s * 0.50), s * 0.21, -0.9, 0.9, st)
+        c.arc(pt(s * 0.50, s * 0.50), s * 0.21, 2.24, 4.04, st)
+        c.arc(pt(s * 0.50, s * 0.50), s * 0.35, -0.9, 0.9, st)
+        c.arc(pt(s * 0.50, s * 0.50), s * 0.35, 2.24, 4.04, st)
+    }
+}
+
+pub fn icon_sidebar_toggle<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.085)
+        c.line(pt(s * 0.18, s * 0.22), pt(s * 0.82, s * 0.22), st)
+        c.line(pt(s * 0.82, s * 0.22), pt(s * 0.82, s * 0.78), st)
+        c.line(pt(s * 0.82, s * 0.78), pt(s * 0.18, s * 0.78), st)
+        c.line(pt(s * 0.18, s * 0.78), pt(s * 0.18, s * 0.22), st)
+        c.line(pt(s * 0.62, s * 0.22), pt(s * 0.62, s * 0.78), st)
+    }
+}
+
+pub fn icon_expand<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.088)
+        c.line(pt(s * 0.20, s * 0.38), pt(s * 0.20, s * 0.20), st)
+        c.line(pt(s * 0.20, s * 0.20), pt(s * 0.38, s * 0.20), st)
+        c.line(pt(s * 0.62, s * 0.20), pt(s * 0.80, s * 0.20), st)
+        c.line(pt(s * 0.80, s * 0.20), pt(s * 0.80, s * 0.38), st)
+        c.line(pt(s * 0.20, s * 0.62), pt(s * 0.20, s * 0.80), st)
+        c.line(pt(s * 0.20, s * 0.80), pt(s * 0.38, s * 0.80), st)
+        c.line(pt(s * 0.62, s * 0.80), pt(s * 0.80, s * 0.80), st)
+        c.line(pt(s * 0.80, s * 0.80), pt(s * 0.80, s * 0.62), st)
+    }
+}
+
+pub fn icon_user<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.09)
+        c.arc(pt(s * 0.50, s * 0.36), s * 0.15, 0.0, 6.283, st)
+        c.arc(pt(s * 0.50, s * 0.86), s * 0.28, 3.6, 5.82, st)
+    }
+}
+
+pub fn icon_download<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color, done: bool) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.09)
+        if done {
+            c.arc(pt(s * 0.50, s * 0.50), s * 0.34, 0.0, 6.283, st)
+            c.line(pt(s * 0.34, s * 0.52), pt(s * 0.46, s * 0.64), st)
+            c.line(pt(s * 0.46, s * 0.64), pt(s * 0.68, s * 0.38), st)
+        } else {
+            c.line(pt(s * 0.50, s * 0.20), pt(s * 0.50, s * 0.66), st)
+            c.line(pt(s * 0.32, s * 0.50), pt(s * 0.50, s * 0.68), st)
+            c.line(pt(s * 0.68, s * 0.50), pt(s * 0.50, s * 0.68), st)
+            c.line(pt(s * 0.22, s * 0.80), pt(s * 0.78, s * 0.80), st)
+        }
+    }
+}
+
+pub fn icon_volume<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color, muted: bool) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.09)
+        c.tri_solid(pt(s * 0.20, s * 0.50), pt(s * 0.48, s * 0.26), pt(s * 0.48, s * 0.74), ink, 0u32)
+        if muted {
+            c.line(pt(s * 0.62, s * 0.36), pt(s * 0.84, s * 0.64), st)
+            c.line(pt(s * 0.84, s * 0.36), pt(s * 0.62, s * 0.64), st)
+        } else {
+            c.arc(pt(s * 0.52, s * 0.50), s * 0.17, -0.85, 0.85, st)
+            c.arc(pt(s * 0.52, s * 0.50), s * 0.29, -0.85, 0.85, st)
+        }
+    }
+}
+
+pub fn icon_eq_bars<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    size: f32,
+    ink: ui.Color,
+    bands: [f32; 5],
+    playing: bool,
+) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.15)
+        let b0 = if playing { std.num.clamp<f32>(0.22 + bands[0] * 0.68, 0.22, 0.88) } else { 0.32 }
+        let b1 = if playing { std.num.clamp<f32>(0.26 + bands[2] * 0.66, 0.26, 0.90) } else { 0.62 }
+        let b2 = if playing { std.num.clamp<f32>(0.20 + bands[4] * 0.68, 0.20, 0.85) } else { 0.42 }
+        c.line(pt(s * 0.22, s * 0.84), pt(s * 0.22, s * (0.84 - b0 * 0.66)), st)
+        c.line(pt(s * 0.50, s * 0.84), pt(s * 0.50, s * (0.84 - b1 * 0.66)), st)
+        c.line(pt(s * 0.78, s * 0.84), pt(s * 0.78, s * (0.84 - b2 * 0.66)), st)
+    }
+}
+
+pub fn icon_win_min<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.085)
+        c.line(pt(s * 0.22, s * 0.52), pt(s * 0.78, s * 0.52), st)
+    }
+}
+
+pub fn icon_win_max<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color, maximized: bool) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.085)
+        if maximized {
+            // Overlapping restore squares
+            c.line(pt(s * 0.22, s * 0.36), pt(s * 0.66, s * 0.36), st)
+            c.line(pt(s * 0.66, s * 0.36), pt(s * 0.66, s * 0.78), st)
+            c.line(pt(s * 0.66, s * 0.78), pt(s * 0.22, s * 0.78), st)
+            c.line(pt(s * 0.22, s * 0.78), pt(s * 0.22, s * 0.36), st)
+            c.line(pt(s * 0.34, s * 0.24), pt(s * 0.78, s * 0.24), st)
+            c.line(pt(s * 0.78, s * 0.24), pt(s * 0.78, s * 0.66), st)
+        } else {
+            c.line(pt(s * 0.24, s * 0.24), pt(s * 0.76, s * 0.24), st)
+            c.line(pt(s * 0.76, s * 0.24), pt(s * 0.76, s * 0.76), st)
+            c.line(pt(s * 0.76, s * 0.76), pt(s * 0.24, s * 0.76), st)
+            c.line(pt(s * 0.24, s * 0.76), pt(s * 0.24, s * 0.24), st)
+        }
+    }
+}
+
+pub fn icon_win_close<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.09)
+        c.line(pt(s * 0.25, s * 0.25), pt(s * 0.75, s * 0.75), st)
+        c.line(pt(s * 0.75, s * 0.25), pt(s * 0.25, s * 0.75), st)
+    }
+}

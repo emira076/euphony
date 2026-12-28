@@ -1,0 +1,392 @@
+namespace innertune
+
+@derive(Copy, Eq, Show)
+pub enum Screen {
+    Home
+    Explore
+    Library
+    LocalFiles
+    History
+    Search
+    Stats
+    ArtistView
+    AlbumView
+    PlaylistView
+    Settings
+}
+
+@derive(Copy, Eq, Show)
+pub enum LibraryTab {
+    Playlists
+    Songs
+    Albums
+    Artists
+    Subscriptions
+    Uploads
+}
+
+@derive(Copy, Eq, Show)
+pub enum LibrarySource {
+    All
+    YouTubeMusic
+    LocalComputer
+}
+
+@derive(Copy, Eq, Show)
+pub enum NowPlayingTab {
+    UpNext
+    Lyrics
+    Related
+}
+
+@derive(Copy, Eq, Show)
+pub enum SearchFilter {
+    All
+    Songs
+    Videos
+    Albums
+    Artists
+    Playlists
+}
+
+@derive(Copy, Eq, Show)
+pub enum RepeatMode {
+    Off
+    All
+    One
+}
+
+@derive(Copy, Eq, Show)
+pub enum MapleTheme {
+    MapleDark
+    Nord
+    Gruvbox
+    RosePine
+    Solarized
+    CatppuccinMocha
+    Light
+}
+
+@derive(Copy, Eq, Show)
+pub enum AudioQuality {
+    High
+    Medium
+    Low
+}
+
+@derive(Copy, Eq, Show)
+pub enum SettingsTab {
+    Account
+    Appearance
+    Playback
+    Sound
+    Lyrics
+    Discord
+    Storage
+}
+
+@derive(Copy, Eq, Show)
+pub enum EqPreset {
+    Flat
+    BassBoost
+    Vocal
+    Rock
+    Electronic
+    Jazz
+    Acoustic
+}
+
+@derive(Copy, Eq, Show)
+pub enum PageWidth {
+    Centered
+    Wide
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiscordDisplayMode {
+    TrackName
+    ArtistName
+    AppName
+}
+
+@derive(Copy, Eq, Show)
+pub enum SongsFilter {
+    All
+    Liked
+    Downloaded
+}
+
+@derive(Copy, Eq, Show)
+pub enum SongsSort {
+    Recent
+    Title
+    Artist
+    PlayCount
+}
+
+@derive(Eq, Show)
+pub struct AccountInfo {
+    pub signed_in: bool = false
+    pub name: str = ""
+    pub handle: str = ""
+    pub avatar_url: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Song {
+    pub id: str
+    pub title: str
+    pub artist: str
+    pub artist_id: str = ""
+    pub album: str = ""
+    pub album_id: str = ""
+    pub duration_sec: u64 = 0
+    pub thumbnail_url: str = ""
+    pub liked: bool = false
+    pub in_library: bool = false
+    pub downloaded: bool = false
+    pub local_path: str = ""
+    pub play_count: u64 = 0
+    pub total_play_ms: u64 = 0
+    pub explicit: bool = false
+}
+
+@derive(Eq, Show)
+pub struct AlbumSummary {
+    pub browse_id: str
+    pub playlist_id: str = ""
+    pub title: str
+    pub artist: str = ""
+    pub artist_id: str = ""
+    pub year: str = ""
+    pub thumbnail_url: str = ""
+    pub explicit: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ArtistSummary {
+    pub browse_id: str
+    pub name: str
+    pub thumbnail_url: str = ""
+    pub subscribers: str = ""
+}
+
+@derive(Eq, Show)
+pub struct PlaylistSummary {
+    pub id: str
+    pub title: str
+    pub author: str = ""
+    pub song_count: str = ""
+    pub thumbnail_url: str = ""
+    pub is_local: bool = false
+    pub pinned: bool = false
+}
+
+@derive(Eq, Show)
+pub enum HomeItem {
+    Track { pub song: Song }
+    Album { pub album: AlbumSummary }
+    Artist { pub artist: ArtistSummary }
+    Playlist { pub playlist: PlaylistSummary }
+}
+
+@derive(Eq, Show)
+pub struct HomeSection {
+    pub title: str
+    pub label: str = ""
+    pub items: Vec<HomeItem> = []
+}
+
+@derive(Eq, Show)
+pub struct SearchResults {
+    pub query: str = ""
+    pub songs: Vec<Song> = []
+    pub videos: Vec<Song> = []
+    pub albums: Vec<AlbumSummary> = []
+    pub artists: Vec<ArtistSummary> = []
+    pub playlists: Vec<PlaylistSummary> = []
+}
+
+@derive(Eq, Show)
+pub struct AlbumDetail {
+    pub album: AlbumSummary
+    pub songs: Vec<Song> = []
+}
+
+@derive(Eq, Show)
+pub struct ArtistDetail {
+    pub artist: ArtistSummary
+    pub description: str = ""
+    pub songs: Vec<Song> = []
+    pub albums: Vec<AlbumSummary> = []
+    pub singles: Vec<AlbumSummary> = []
+    pub related: Vec<ArtistSummary> = []
+}
+
+@derive(Eq, Show)
+pub struct PlaylistDetail {
+    pub playlist: PlaylistSummary
+    pub songs: Vec<Song> = []
+}
+
+@derive(Eq, Show)
+pub struct CloudLibraryData {
+    pub playlists: Vec<PlaylistSummary> = []
+    pub liked_songs: Vec<Song> = []
+    pub albums: Vec<AlbumSummary> = []
+    pub artists: Vec<ArtistSummary> = []
+    pub subscriptions: Vec<ArtistSummary> = []
+    pub history: Vec<Song> = []
+}
+
+/// Single word/syllable timestamp for dynamic word-by-word karaoke lyrics (Maple Screenshot 3).
+@derive(Eq, Show)
+pub struct LyricWord {
+    pub text: str
+    pub start_ms: i64
+    pub end_ms: i64 = -1i64
+}
+
+@derive(Eq, Show)
+pub struct LyricLine {
+    pub time_ms: i64
+    pub end_ms: i64 = -1i64
+    pub text: str
+    pub translation: str = ""
+    pub words: Vec<LyricWord> = []
+    pub is_instrumental: bool = false
+}
+
+@derive(Eq, Show)
+pub struct LyricsDoc {
+    pub song_id: str = ""
+    pub synced: bool = false
+    pub has_word_sync: bool = false
+    pub source: str = ""
+    pub lines: Vec<LyricLine> = []
+}
+
+@derive(Eq, Show)
+pub struct HistoryEntry {
+    pub song: Song
+    pub played_at: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct StatArtist {
+    pub name: str
+    pub play_count: u64
+    pub total_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct ListeningStats {
+    pub total_plays: u64 = 0
+    pub total_ms: u64 = 0
+    pub unique_songs: u64 = 0
+    pub top_songs: Vec<Song> = []
+    pub top_artists: Vec<StatArtist> = []
+}
+
+@derive(Show)
+pub struct AppSettings {
+    // Appearance
+    pub theme: MapleTheme = .MapleDark
+    pub dynamic_theme: bool = true
+    pub show_queue_sidebar: bool = true
+    pub page_width: PageWidth = .Centered
+    pub translucent_player: bool = true
+    pub reduce_motion: bool = false
+    pub lyrics_font_scale: f32 = 1.0
+    pub startup_screen: Screen = .Home
+    pub compact_mode: bool = false
+
+    // Playback & Quality
+    pub gapless_playback: bool = true
+    pub auto_radio: bool = true
+    pub audio_quality: AudioQuality = .High
+    pub skip_silence: bool = false
+    pub normalize_audio: bool = true
+    pub tempo: f32 = 1.0
+    pub pitch: f32 = 0.0
+    pub volume: f32 = 0.85
+
+    // Sound & Equalizer
+    pub eq_preset: EqPreset = .Flat
+    pub eq_bass_db: f32 = 0.0
+    pub eq_treble_db: f32 = 0.0
+    pub buffer_frames: u64 = 1024
+
+    // Lyrics
+    pub lyrics_enabled: bool = true
+    pub lyrics_syllable_fade: bool = true
+    pub auto_translate_lyrics: bool = false
+
+    // Discord Rich Presence (customizable!)
+    pub discord_enabled: bool = true
+    pub discord_client_id: str = "834475359071633499"
+    pub discord_display_mode: DiscordDisplayMode = .TrackName
+    pub discord_details_tpl: str = "{title}"
+    pub discord_state_tpl: str = "{artist}"
+    pub discord_large_text_tpl: str = "{album}"
+    pub discord_show_art: bool = true
+    pub discord_show_timestamps: bool = true
+    pub discord_show_button: bool = true
+    pub discord_button_label: str = "Listen on YouTube Music"
+    pub discord_show_paused: bool = true
+
+    // Account & Storage
+    pub cookie: str = ""
+    pub local_music_dir: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct RgbSeed {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+pub fn format_duration(sec: u64) -> str {
+    let mins = sec / 60
+    let rem = sec % 60
+    if rem < 10 {
+        "${mins}:0${rem}"
+    } else {
+        "${mins}:${rem}"
+    }
+}
+
+pub fn format_ms(ms: i64) -> str {
+    let clamped = if ms < 0 { 0u64 } else { (ms / 1000).to_u64() }
+    format_duration(clamped)
+}
+
+pub fn parse_duration_text(s: str) -> u64 {
+    let parts = s.trim().split(":")
+    if parts.len() == 2 {
+        let m = std.num.parse_u64(parts[0].trim()) ?? 0
+        let sec = std.num.parse_u64(parts[1].trim()) ?? 0
+        m * 60 + sec
+    } else if parts.len() == 3 {
+        let h = std.num.parse_u64(parts[0].trim()) ?? 0
+        let m = std.num.parse_u64(parts[1].trim()) ?? 0
+        let sec = std.num.parse_u64(parts[2].trim()) ?? 0
+        h * 3600 + m * 60 + sec
+    } else {
+        0
+    }
+}
+
+pub fn default_seed() -> RgbSeed {
+    // Maple signature warm amber-gold accent (#d49b4b)
+    RgbSeed { r: 212u8, g: 155u8, b: 75u8 }
+}
+
+test "duration formatting and parsing" {
+    assert format_duration(0) == "0:00"
+    assert format_duration(65) == "1:05"
+    assert format_duration(195) == "3:15"
+    assert parse_duration_text("3:34") == 214
+    assert parse_duration_text("1:02:05") == 3725
+}

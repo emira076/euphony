@@ -1,0 +1,1278 @@
+namespace innertune
+
+priv const YTM_BASE: str = "https://music.youtube.com/youtubei/v1/"
+priv const WEB_REMIX_VER: str = "1.20250115.01.00"
+priv const WEB_UA: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+priv fn ytm_web_context() -> str {
+    r#"{"client":{"clientName":"WEB_REMIX","clientVersion":"1.20250115.01.00","hl":"en","gl":"US"}}"#
+}
+
+priv fn ytm_post(endpoint: str, body: str, cookie: str) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader } {
+    let url = "${YTM_BASE}${endpoint}?prettyPrint=false"
+    let req = http.ClientRequest.post(url)
+        .with_header("User-Agent", WEB_UA)?
+        .with_header("X-YouTube-Client-Name", "67")?
+        .with_header("X-YouTube-Client-Version", WEB_REMIX_VER)?
+        .with_header("Origin", "https://music.youtube.com")?
+        .with_header("X-Origin", "https://music.youtube.com")?
+        .with_header("Referer", "https://music.youtube.com/")?
+        .with_timeout(http.ClientTimeout { total_ms: 15_000 })
+        .with_max_response_bytes(16 * 1024 * 1024)
+        .with_json_body(body)
+
+    let req2 = if !cookie.is_empty() {
+        let unix_sec = std.sys.Clock.wall().ns / 1_000_000_000i64
+        let auth_hdr = build_sapisidhash_auth(cookie, unix_sec)
+        let r_c = req.with_header("Cookie", cookie)?.with_header("X-Goog-AuthUser", "0")?
+        if !auth_hdr.is_empty() {
+            r_c.with_header("Authorization", auth_hdr)?
+        } else {
+            move r_c
+        }
+    } else {
+        move req
+    }
+    let resp = http.Client.execute(req2)?.filter_status_ok()?
+    let out: Vec<u8> = []
+    out.push_bytes(resp.bytes())
+    out
+}
+
+priv fn read_runs_text(c: std.json.Cursor) -> str {
+    let runs_opt = c.opt_field("runs") catch { _ => return "" }
+    let .Some(runs_ro) = runs_opt else { return "" }
+    let runs = runs_ro
+    let out = ""
+    loop {
+        let next_opt = runs.next_elem() catch { _ => break }
+        let .Some(el) = next_opt else { break }
+        let t = el.opt_str("text") catch { _ => .None }
+        if t is .Some(s) { out.push(s) }
+    }
+    out
+}
+
+priv fn read_first_run_text(c: std.json.Cursor) -> str {
+    let runs_opt = c.opt_field("runs") catch { _ => return "" }
+    let .Some(runs_ro) = runs_opt else { return "" }
+    let runs = runs_ro
+    let first_opt = runs.next_elem() catch { _ => return "" }
+    let .Some(el) = first_opt else { return "" }
+    el.opt_str("text") catch { _ => .None } ?? ""
+}
+
+priv fn read_thumbnail_url(c: std.json.Cursor) -> str {
+    let thumb_obj = c.opt_field("musicThumbnailRenderer") catch { _ => .None }
+    let inner: Option<std.json.Cursor> = match thumb_obj {
+        .Some(mtr) => mtr.opt_field("thumbnail") catch { _ => .None }
+        .None => match (c.opt_field("thumbnail") catch { _ => .None }) {
+            .Some(t) => .Some(t)
+            .None => .Some(c)
+        }
+    }
+    let .Some(t_obj) = inner else { return "" }
+    let arr_opt = t_obj.opt_field("thumbnails") catch { _ => return "" }
+    let .Some(arr_ro) = arr_opt else { return "" }
+    let arr = arr_ro
+    let best = ""
+    loop {
+        let next_opt = arr.next_elem() catch { _ => break }
+        let .Some(el) = next_opt else { break }
+        let u = el.opt_str("url") catch { _ => .None } ?? ""
+        if !u.is_empty() { best = u }
+    }
+    if best.starts_with("//") { "https:${best}" } else { best }
+}
+
+priv fn cursor_opt_path2(c: std.json.Cursor, k1: str, k2: str) -> Option<std.json.Cursor> {
+    let a = c.opt_field(k1) catch { _ => return .None }
+    let .Some(ca) = a else { return .None }
+    ca.opt_field(k2) catch { _ => .None }
+}
+
+priv fn cursor_opt_path3(c: std.json.Cursor, k1: str, k2: str, k3: str) -> Option<std.json.Cursor> {
+    let b = cursor_opt_path2(c, k1, k2)
+    let .Some(cb) = b else { return .None }
+    cb.opt_field(k3) catch { _ => .None }
+}
+
+/// Fetches signed-in Google / YouTube Music account profile name, handle, and avatar via `account/account_menu`.
+pub fn fetch_account_info(cookie: str) -> AccountInfo needs { http.Client, std.sys.Clock } {
+    if cookie.is_empty() { return AccountInfo {} }
+    let body = "{\"context\":${ytm_web_context()},\"deviceTheme\":\"DEVICE_THEME_SUPPORTED\",\"userInterfaceTheme\":\"USER_INTERFACE_THEME_DARK\"}"
+    let raw = ytm_post("account/account_menu", body, cookie) catch { _ => return AccountInfo {} }
+    let c = std.json.Cursor.new(raw.view_of())
+
+    let actions_opt = c.opt_field("actions") catch { _ => return AccountInfo {} }
+    let .Some(actions_ro) = actions_opt else { return AccountInfo {} }
+    let actions = actions_ro
+    if (actions.next_elem() catch { _ => .None }) is .Some(a0) {
+        if cursor_opt_path3(a0, "openPopupAction", "popup", "multiPageMenuRenderer") is .Some(mpm) {
+            if cursor_opt_path2(mpm, "header", "activeAccountHeaderRenderer") is .Some(hdr) {
+                let name = match hdr.opt_field("accountName") catch { _ => .None } {
+                    .Some(an) => read_runs_text(an)
+                    .None => ""
+                }
+                let handle = match hdr.opt_field("channelHandle") catch { _ => .None } {
+                    .Some(ch) => read_runs_text(ch)
+                    .None => ""
+                }
+                let avatar = match hdr.opt_field("accountPhoto") catch { _ => .None } {
+                    .Some(ap) => read_thumbnail_url(ap)
+                    .None => ""
+                }
+                if !name.is_empty() {
+                    return AccountInfo {
+                        signed_in: true
+                        name
+                        handle
+                        avatar_url: avatar
+                    }
+                }
+            }
+        }
+    }
+    AccountInfo {}
+}
+
+priv fn parse_responsive_item(r: std.json.Cursor) -> Option<HomeItem> {
+    let thumb = match r.opt_field("thumbnail") catch { _ => .None } {
+        .Some(t) => read_thumbnail_url(t)
+        .None => ""
+    }
+
+    let nav_opt = r.opt_field("navigationEndpoint") catch { _ => .None }
+    let browse_id = ""
+    let page_type = ""
+    let nav_video_id = ""
+    if nav_opt is .Some(nav) {
+        if (nav.opt_field("browseEndpoint") catch { _ => .None }) is .Some(be) {
+            browse_id = (be.opt_str("browseId") catch { _ => .None }) ?? ""
+            if cursor_opt_path2(be, "browseEndpointContextSupportedConfigs", "browseEndpointContextMusicConfig") is .Some(mc) {
+                page_type = (mc.opt_str("pageType") catch { _ => .None }) ?? ""
+            }
+        }
+        if (nav.opt_field("watchEndpoint") catch { _ => .None }) is .Some(we) {
+            nav_video_id = (we.opt_str("videoId") catch { _ => .None }) ?? ""
+        }
+    }
+
+    let pid_video_id = ""
+    if (r.opt_field("playlistItemData") catch { _ => .None }) is .Some(pid) {
+        pid_video_id = (pid.opt_str("videoId") catch { _ => .None }) ?? ""
+    }
+
+    let ov_video_id = ""
+    let ov_playlist_id = ""
+    if cursor_opt_path3(r, "overlay", "musicItemThumbnailOverlayRenderer", "content") is .Some(oc) {
+        if cursor_opt_path2(oc, "musicPlayButtonRenderer", "playNavigationEndpoint") is .Some(pne) {
+            if (pne.opt_field("watchEndpoint") catch { _ => .None }) is .Some(we) {
+                ov_video_id = (we.opt_str("videoId") catch { _ => .None }) ?? ""
+                ov_playlist_id = (we.opt_str("playlistId") catch { _ => .None }) ?? ""
+            }
+            if (pne.opt_field("watchPlaylistEndpoint") catch { _ => .None }) is .Some(wpe) {
+                if ov_playlist_id.is_empty() {
+                    ov_playlist_id = (wpe.opt_str("playlistId") catch { _ => .None }) ?? ""
+                }
+            }
+        }
+    }
+
+    let title = ""
+    let flex_video_id = ""
+    let artist_name = ""
+    let artist_id = ""
+    let album_name = ""
+    let album_id = ""
+    let duration_sec: u64 = 0
+    let year_str = ""
+    let sub_text = ""
+
+    if (r.opt_field("flexColumns") catch { _ => .None }) is .Some(fcols_ro) {
+        let fcols = fcols_ro
+        let col_idx: u64 = 0
+        loop {
+            let elem_opt = fcols.next_elem() catch { _ => break }
+            let .Some(el) = elem_opt else { break }
+            if cursor_opt_path2(el, "musicResponsiveListItemFlexColumnRenderer", "text") is .Some(txt) {
+                if col_idx == 0 {
+                    title = read_runs_text(txt)
+                    if (txt.opt_field("runs") catch { _ => .None }) is .Some(runs_ro) {
+                        let runs = runs_ro
+                        if (runs.next_elem() catch { _ => .None }) is .Some(r0) {
+                            if cursor_opt_path2(r0, "navigationEndpoint", "watchEndpoint") is .Some(we) {
+                                flex_video_id = (we.opt_str("videoId") catch { _ => .None }) ?? ""
+                            }
+                        }
+                    }
+                } else if col_idx == 1 {
+                    sub_text = read_runs_text(txt)
+                    if (txt.opt_field("runs") catch { _ => .None }) is .Some(runs_ro) {
+                        let runs = runs_ro
+                        loop {
+                            let ro = runs.next_elem() catch { _ => break }
+                            let .Some(run) = ro else { break }
+                            let rt = (run.opt_str("text") catch { _ => .None }) ?? ""
+                            let trimmed = rt.trim()
+                            if trimmed.is_empty() || trimmed == "•" || trimmed == "·" || trimmed == "," || trimmed == "&" {
+                                continue
+                            }
+                            let run_bid = ""
+                            let run_pt = ""
+                            if cursor_opt_path2(run, "navigationEndpoint", "browseEndpoint") is .Some(be) {
+                                run_bid = (be.opt_str("browseId") catch { _ => .None }) ?? ""
+                                if cursor_opt_path2(be, "browseEndpointContextSupportedConfigs", "browseEndpointContextMusicConfig") is .Some(mc) {
+                                    run_pt = (mc.opt_str("pageType") catch { _ => .None }) ?? ""
+                                }
+                            }
+                            if run_pt == "MUSIC_PAGE_TYPE_ARTIST" || run_bid.starts_with("UC") {
+                                if artist_name.is_empty() {
+                                    artist_name = trimmed
+                                    artist_id = run_bid
+                                } else {
+                                    artist_name.push(", ")
+                                    artist_name.push(trimmed)
+                                }
+                            } else if run_pt == "MUSIC_PAGE_TYPE_ALBUM" || run_bid.starts_with("MPREb_") {
+                                if album_name.is_empty() {
+                                    album_name = trimmed
+                                    album_id = run_bid
+                                }
+                            } else if trimmed.contains(":") {
+                                let d = parse_duration_text(trimmed)
+                                if d > 0 { duration_sec = d }
+                            } else if trimmed.len() == 4 && (std.num.parse_u64(trimmed) catch { _ => 0u64 }) >= 1900 {
+                                year_str = trimmed
+                            } else if artist_name.is_empty()
+                                && trimmed != "Song" && trimmed != "Video" && trimmed != "Album"
+                                && trimmed != "Single" && trimmed != "EP" && trimmed != "Artist"
+                                && trimmed != "Playlist" && !trimmed.contains("plays") && !trimmed.contains("views")
+                                && !trimmed.contains("subscribers") {
+                                artist_name = trimmed
+                            }
+                        }
+                    }
+                }
+            }
+            col_idx += 1
+        }
+    }
+
+    if duration_sec == 0 {
+        if (r.opt_field("fixedColumns") catch { _ => .None }) is .Some(fixcols_ro) {
+            let fixcols = fixcols_ro
+            if (fixcols.next_elem() catch { _ => .None }) is .Some(el) {
+                if cursor_opt_path2(el, "musicResponsiveListItemFixedColumnRenderer", "text") is .Some(txt) {
+                    duration_sec = parse_duration_text(read_runs_text(txt))
+                }
+            }
+        }
+    }
+
+    if title.is_empty() { return .None }
+
+    let video_id = if !pid_video_id.is_empty() {
+        pid_video_id
+    } else if !flex_video_id.is_empty() {
+        flex_video_id
+    } else if !ov_video_id.is_empty() {
+        ov_video_id
+    } else {
+        nav_video_id
+    }
+
+    if page_type == "MUSIC_PAGE_TYPE_ARTIST" || (browse_id.starts_with("UC") && video_id.is_empty()) {
+        return .Some(.Artist {
+            artist: ArtistSummary { browse_id, name: title, thumbnail_url: thumb, subscribers: sub_text }
+        })
+    }
+    if page_type == "MUSIC_PAGE_TYPE_ALBUM" || (browse_id.starts_with("MPREb_") && video_id.is_empty()) {
+        return .Some(.Album {
+            album: AlbumSummary {
+                browse_id
+                playlist_id: ov_playlist_id
+                title
+                artist: artist_name
+                artist_id
+                year: year_str
+                thumbnail_url: thumb
+            }
+        })
+    }
+    if page_type == "MUSIC_PAGE_TYPE_PLAYLIST" || (browse_id.starts_with("VL") && video_id.is_empty()) {
+        let pl_id = if browse_id.starts_with("VL") { browse_id[2..browse_id.len()].clone() } else { browse_id }
+        return .Some(.Playlist {
+            playlist: PlaylistSummary {
+                id: pl_id
+                title
+                author: artist_name
+                song_count: sub_text
+                thumbnail_url: thumb
+                is_local: false
+            }
+        })
+    }
+    if !video_id.is_empty() {
+        return .Some(.Track {
+            song: Song {
+                id: video_id
+                title
+                artist: if artist_name.is_empty() { "YouTube Music" } else { artist_name }
+                artist_id
+                album: album_name
+                album_id
+                duration_sec
+                thumbnail_url: thumb
+            }
+        })
+    }
+    .None
+}
+
+priv fn parse_two_row_item(r: std.json.Cursor) -> Option<HomeItem> {
+    let title = match r.opt_field("title") catch { _ => .None } {
+        .Some(t) => read_runs_text(t)
+        .None => ""
+    }
+    if title.is_empty() { return .None }
+
+    let subtitle = match r.opt_field("subtitle") catch { _ => .None } {
+        .Some(s) => read_runs_text(s)
+        .None => ""
+    }
+    let thumb = match r.opt_field("thumbnailRenderer") catch { _ => .None } {
+        .Some(t) => read_thumbnail_url(t)
+        .None => ""
+    }
+
+    let video_id = ""
+    let browse_id = ""
+    let page_type = ""
+    if (r.opt_field("navigationEndpoint") catch { _ => .None }) is .Some(nav) {
+        if (nav.opt_field("watchEndpoint") catch { _ => .None }) is .Some(we) {
+            video_id = (we.opt_str("videoId") catch { _ => .None }) ?? ""
+        }
+        if (nav.opt_field("browseEndpoint") catch { _ => .None }) is .Some(be) {
+            browse_id = (be.opt_str("browseId") catch { _ => .None }) ?? ""
+            if cursor_opt_path2(be, "browseEndpointContextSupportedConfigs", "browseEndpointContextMusicConfig") is .Some(mc) {
+                page_type = (mc.opt_str("pageType") catch { _ => .None }) ?? ""
+            }
+        }
+    }
+
+    let artist = ""
+    let year_str = ""
+    if (r.opt_field("subtitle") catch { _ => .None }) is .Some(sub_c) {
+        if (sub_c.opt_field("runs") catch { _ => .None }) is .Some(runs_ro) {
+            let runs = runs_ro
+            loop {
+                let ro = runs.next_elem() catch { _ => break }
+                let .Some(run) = ro else { break }
+                let t = ((run.opt_str("text") catch { _ => .None }) ?? "").trim()
+                if t.is_empty() || t == "•" || t == "·" || t == "Album" || t == "Single" || t == "EP" || t == "Song" || t == "Playlist" {
+                    continue
+                }
+                if t.len() == 4 && (std.num.parse_u64(t) catch { _ => 0u64 }) >= 1900 {
+                    year_str = t
+                } else if artist.is_empty() {
+                    artist = t
+                }
+            }
+        }
+    }
+
+    if !video_id.is_empty() {
+        return .Some(.Track {
+            song: Song {
+                id: video_id
+                title
+                artist: if artist.is_empty() { subtitle } else { artist }
+                thumbnail_url: thumb
+            }
+        })
+    }
+    if page_type == "MUSIC_PAGE_TYPE_ALBUM" || browse_id.starts_with("MPREb_") {
+        return .Some(.Album {
+            album: AlbumSummary {
+                browse_id
+                title
+                artist: if artist.is_empty() { subtitle } else { artist }
+                year: year_str
+                thumbnail_url: thumb
+            }
+        })
+    }
+    if page_type == "MUSIC_PAGE_TYPE_ARTIST" || browse_id.starts_with("UC") {
+        return .Some(.Artist {
+            artist: ArtistSummary { browse_id, name: title, thumbnail_url: thumb, subscribers: subtitle }
+        })
+    }
+    if page_type == "MUSIC_PAGE_TYPE_PLAYLIST" || browse_id.starts_with("VL") || browse_id.starts_with("RD") || browse_id == "LM" {
+        let pl_id = if browse_id.starts_with("VL") { browse_id[2..browse_id.len()].clone() } else { browse_id }
+        return .Some(.Playlist {
+            playlist: PlaylistSummary {
+                id: pl_id
+                title
+                author: artist
+                song_count: subtitle
+                thumbnail_url: thumb
+                is_local: false
+            }
+        })
+    }
+    .None
+}
+
+priv fn parse_browse_sections(raw: [u8]) -> Vec<HomeSection> {
+    let sections: Vec<HomeSection> = []
+    let c = std.json.Cursor.new(raw)
+
+    let tabs_opt = cursor_opt_path3(c, "contents", "singleColumnBrowseResultsRenderer", "tabs")
+    let .Some(tabs_ro) = tabs_opt else { return sections }
+    let tabs = tabs_ro
+    let tab0_opt = tabs.next_elem() catch { _ => return sections }
+    let .Some(tab0) = tab0_opt else { return sections }
+    let sec_list_opt = cursor_opt_path3(tab0, "tabRenderer", "content", "sectionListRenderer")
+    let .Some(sec_list) = sec_list_opt else { return sections }
+    let contents_opt = sec_list.opt_field("contents") catch { _ => return sections }
+    let .Some(contents_ro) = contents_opt else { return sections }
+    let contents = contents_ro
+
+    loop {
+        let el_opt = contents.next_elem() catch { _ => break }
+        let .Some(el) = el_opt else { break }
+
+        if (el.opt_field("musicCarouselShelfRenderer") catch { _ => .None }) is .Some(shelf) {
+            let hdr_title = ""
+            let hdr_label = ""
+            if cursor_opt_path2(shelf, "header", "musicCarouselShelfBasicHeaderRenderer") is .Some(h) {
+                if (h.opt_field("title") catch { _ => .None }) is .Some(t) { hdr_title = read_runs_text(t) }
+                if (h.opt_field("strapline") catch { _ => .None }) is .Some(sl) { hdr_label = read_runs_text(sl) }
+            }
+            let items: Vec<HomeItem> = []
+            if (shelf.opt_field("contents") catch { _ => .None }) is .Some(sc_ro) {
+                let sc = sc_ro
+                loop {
+                    let it_opt = sc.next_elem() catch { _ => break }
+                    let .Some(it) = it_opt else { break }
+                    if (it.opt_field("musicResponsiveListItemRenderer") catch { _ => .None }) is .Some(rli) {
+                        if parse_responsive_item(rli) is .Some(parsed) { items.push(move parsed) }
+                    } else if (it.opt_field("musicTwoRowItemRenderer") catch { _ => .None }) is .Some(tri) {
+                        if parse_two_row_item(tri) is .Some(parsed) { items.push(move parsed) }
+                    }
+                }
+            }
+            if !items.is_empty() {
+                let final_title = if hdr_title.is_empty() { "Recommended" } else { hdr_title }
+                sections.push(HomeSection { title: final_title, label: hdr_label, items: move items })
+            }
+        } else if (el.opt_field("musicShelfRenderer") catch { _ => .None }) is .Some(shelf) {
+            let hdr_title = match shelf.opt_field("title") catch { _ => .None } {
+                .Some(t) => read_runs_text(t)
+                .None => "Songs"
+            }
+            let items: Vec<HomeItem> = []
+            if (shelf.opt_field("contents") catch { _ => .None }) is .Some(sc_ro) {
+                let sc = sc_ro
+                loop {
+                    let it_opt = sc.next_elem() catch { _ => break }
+                    let .Some(it) = it_opt else { break }
+                    if (it.opt_field("musicResponsiveListItemRenderer") catch { _ => .None }) is .Some(rli) {
+                        if parse_responsive_item(rli) is .Some(parsed) { items.push(move parsed) }
+                    }
+                }
+            }
+            if !items.is_empty() {
+                sections.push(HomeSection { title: hdr_title, items: move items })
+            }
+        } else if (el.opt_field("gridRenderer") catch { _ => .None }) is .Some(grid) {
+            let items: Vec<HomeItem> = []
+            if (grid.opt_field("items") catch { _ => .None }) is .Some(sc_ro) {
+                let sc = sc_ro
+                loop {
+                    let it_opt = sc.next_elem() catch { _ => break }
+                    let .Some(it) = it_opt else { break }
+                    if (it.opt_field("musicTwoRowItemRenderer") catch { _ => .None }) is .Some(tri) {
+                        if parse_two_row_item(tri) is .Some(parsed) { items.push(move parsed) }
+                    }
+                }
+            }
+            if !items.is_empty() {
+                sections.push(HomeSection { title: "Library", items: move items })
+            }
+        }
+    }
+    sections
+}
+
+/// Fetches the YouTube Music Home page (`FEmusic_home`), optionally filtered by mood chip params.
+pub fn fetch_home(cookie: str, mood_params: str = "") -> Vec<HomeSection> needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader } {
+    let body = if mood_params.is_empty() {
+        "{\"context\":${ytm_web_context()},\"browseId\":\"FEmusic_home\"}"
+    } else {
+        let p_json = std.json.encode<str>(mood_params)
+        "{\"context\":${ytm_web_context()},\"browseId\":\"FEmusic_home\",\"params\":${p_json}}"
+    }
+    let raw = ytm_post("browse", body, cookie)?
+    parse_browse_sections(raw.view_of())
+}
+
+/// Fetches YouTube Music Explore (`FEmusic_explore` — New Releases, Charts, Trending).
+pub fn fetch_explore(cookie: str) -> Vec<HomeSection> needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader } {
+    let body = "{\"context\":${ytm_web_context()},\"browseId\":\"FEmusic_explore\"}"
+    let raw = ytm_post("browse", body, cookie)?
+    parse_browse_sections(raw.view_of())
+}
+
+/// Fetches the signed-in user's YouTube Music cloud library (Playlists, Liked Songs, Albums, Artists, Subscriptions, History).
+pub fn fetch_cloud_library(cookie: str) -> CloudLibraryData needs { http.Client, std.sys.Clock } {
+    let out = CloudLibraryData {}
+    if cookie.is_empty() { return out }
+
+    // 1. Playlists (FEmusic_liked_playlists)
+    let pl_raw = ytm_post("browse", "{\"context\":${ytm_web_context()},\"browseId\":\"FEmusic_liked_playlists\"}", cookie) catch { _ => [] }
+    if !pl_raw.is_empty() {
+        for sec in parse_browse_sections(pl_raw.view_of()) {
+            for it in sec.items {
+                if it is .Playlist { playlist } { out.playlists.push(playlist.clone()) }
+            }
+        }
+    }
+
+    // 2. Liked Songs (VLLM)
+    let lk_detail = fetch_playlist("LM", cookie) catch { _ => PlaylistDetail { playlist: PlaylistSummary { id: "LM", title: "Liked Music" } } }
+    for s in lk_detail.songs {
+        let s2 = s.clone()
+        s2.liked = true
+        s2.in_library = true
+        out.liked_songs.push(move s2)
+    }
+
+    // 3. Library Albums (FEmusic_liked_albums)
+    let al_raw = ytm_post("browse", "{\"context\":${ytm_web_context()},\"browseId\":\"FEmusic_liked_albums\"}", cookie) catch { _ => [] }
+    if !al_raw.is_empty() {
+        for sec in parse_browse_sections(al_raw.view_of()) {
+            for it in sec.items {
+                if it is .Album { album } { out.albums.push(album.clone()) }
+            }
+        }
+    }
+
+    // 4. Library Artists (FEmusic_library_corpus_track_artists)
+    let ar_raw = ytm_post("browse", "{\"context\":${ytm_web_context()},\"browseId\":\"FEmusic_library_corpus_track_artists\"}", cookie) catch { _ => [] }
+    if !ar_raw.is_empty() {
+        for sec in parse_browse_sections(ar_raw.view_of()) {
+            for it in sec.items {
+                if it is .Artist { artist } { out.artists.push(artist.clone()) }
+            }
+        }
+    }
+
+    // 5. Subscriptions (FEmusic_library_corpus_artists)
+    let sub_raw = ytm_post("browse", "{\"context\":${ytm_web_context()},\"browseId\":\"FEmusic_library_corpus_artists\"}", cookie) catch { _ => [] }
+    if !sub_raw.is_empty() {
+        for sec in parse_browse_sections(sub_raw.view_of()) {
+            for it in sec.items {
+                if it is .Artist { artist } { out.subscriptions.push(artist.clone()) }
+            }
+        }
+    }
+
+    // 6. Cloud History (FEmusic_history)
+    let hi_raw = ytm_post("browse", "{\"context\":${ytm_web_context()},\"browseId\":\"FEmusic_history\"}", cookie) catch { _ => [] }
+    if !hi_raw.is_empty() {
+        for sec in parse_browse_sections(hi_raw.view_of()) {
+            for it in sec.items {
+                if it is .Track { song } { out.history.push(song.clone()) }
+            }
+        }
+    }
+
+    out
+}
+
+/// Fetches Related songs/albums for Maple's `Up next | Lyrics | Related` ambient player tab.
+pub fn fetch_related_items(video_id: str, cookie: str) -> Vec<HomeSection> needs { http.Client, std.sys.Clock } {
+    let vid_json = std.json.encode<str>(video_id)
+    let body = "{\"context\":${ytm_web_context()},\"videoId\":${vid_json},\"isAudioOnly\":true}"
+    let raw = ytm_post("next", body, cookie) catch { _ => return [] }
+    let c = std.json.Cursor.new(raw.view_of())
+
+    let related_bid = ""
+    if cursor_opt_path3(c, "contents", "singleColumnMusicWatchNextResultsRenderer", "tabbedRenderer") is .Some(tr) {
+        if cursor_opt_path2(tr, "watchNextTabbedResultsRenderer", "tabs") is .Some(tabs_ro) {
+            let tabs = tabs_ro
+            loop {
+                let to = tabs.next_elem() catch { _ => break }
+                let .Some(t) = to else { break }
+                if (t.opt_field("tabRenderer") catch { _ => .None }) is .Some(tabr) {
+                    let bid = match cursor_opt_path2(tabr, "endpoint", "browseEndpoint") {
+                        .Some(be) => (be.opt_str("browseId") catch { _ => .None }) ?? ""
+                        .None => ""
+                    }
+                    if bid.starts_with("MPTRt_") {
+                        related_bid = bid
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if related_bid.is_empty() { return [] }
+    let bid_json = std.json.encode<str>(related_bid)
+    let rraw = ytm_post("browse", "{\"context\":${ytm_web_context()},\"browseId\":${bid_json}}", cookie) catch { _ => return [] }
+    parse_browse_sections(rraw.view_of())
+}
+
+/// Fetches official YouTube Music lyrics text via `next` -> `MPLYt_...` `browse` (ultimate fallback).
+pub fn fetch_ytm_official_lyrics(video_id: str, cookie: str) -> str needs { http.Client, std.sys.Clock } {
+    let vid_json = std.json.encode<str>(video_id)
+    let body = "{\"context\":${ytm_web_context()},\"videoId\":${vid_json},\"isAudioOnly\":true}"
+    let raw = ytm_post("next", body, cookie) catch { _ => return "" }
+    let c = std.json.Cursor.new(raw.view_of())
+
+    let lyr_bid = ""
+    if cursor_opt_path3(c, "contents", "singleColumnMusicWatchNextResultsRenderer", "tabbedRenderer") is .Some(tr) {
+        if cursor_opt_path2(tr, "watchNextTabbedResultsRenderer", "tabs") is .Some(tabs_ro) {
+            let tabs = tabs_ro
+            loop {
+                let to = tabs.next_elem() catch { _ => break }
+                let .Some(t) = to else { break }
+                if (t.opt_field("tabRenderer") catch { _ => .None }) is .Some(tabr) {
+                    let bid = match cursor_opt_path2(tabr, "endpoint", "browseEndpoint") {
+                        .Some(be) => (be.opt_str("browseId") catch { _ => .None }) ?? ""
+                        .None => ""
+                    }
+                    if bid.starts_with("MPLYt_") {
+                        lyr_bid = bid
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if lyr_bid.is_empty() { return "" }
+    let bid_json = std.json.encode<str>(lyr_bid)
+    let lraw = ytm_post("browse", "{\"context\":${ytm_web_context()},\"browseId\":${bid_json}}", cookie) catch { _ => return "" }
+    let lc = std.json.Cursor.new(lraw.view_of())
+    if cursor_opt_path3(lc, "contents", "sectionListRenderer", "contents") is .Some(sc_ro) {
+        let sc = sc_ro
+        if (sc.next_elem() catch { _ => .None }) is .Some(el) {
+            if cursor_opt_path2(el, "musicDescriptionShelfRenderer", "description") is .Some(desc) {
+                return read_runs_text(desc)
+            }
+        }
+    }
+    ""
+}
+
+priv fn search_filter_params(filter: SearchFilter) -> str {
+    match filter {
+        .All => ""
+        .Songs => "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"
+        .Videos => "EgWKAQIQAWoKEAkQChAFEAMQBA%3D%3D"
+        .Albums => "EgWKAQIYAWoKEAkQChAFEAMQBA%3D%3D"
+        .Artists => "EgWKAQIgAWoKEAkQChAFEAMQBA%3D%3D"
+        .Playlists => "Eg-KAQwIABAAGAAgACgBMAV6BAgCEAE%3D"
+    }
+}
+
+pub fn fetch_search(query: str, filter: SearchFilter, cookie: str) -> SearchResults needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader } {
+    let q_json = std.json.encode<str>(query)
+    let params = search_filter_params(filter)
+    let body = if params.is_empty() {
+        "{\"context\":${ytm_web_context()},\"query\":${q_json}}"
+    } else {
+        "{\"context\":${ytm_web_context()},\"query\":${q_json},\"params\":\"${params}\"}"
+    }
+    let raw = ytm_post("search", body, cookie)?
+    let res = SearchResults { query: query.clone() }
+    let c = std.json.Cursor.new(raw.view_of())
+
+    let tabs_opt = cursor_opt_path3(c, "contents", "tabbedSearchResultsRenderer", "tabs")
+    let .Some(tabs_ro) = tabs_opt else { return res }
+    let tabs = tabs_ro
+    let tab0_opt = tabs.next_elem() catch { _ => return res }
+    let .Some(tab0) = tab0_opt else { return res }
+    let sec_list_opt = cursor_opt_path3(tab0, "tabRenderer", "content", "sectionListRenderer")
+    let .Some(sec_list) = sec_list_opt else { return res }
+    let contents_opt = sec_list.opt_field("contents") catch { _ => return res }
+    let .Some(contents_ro) = contents_opt else { return res }
+    let contents = contents_ro
+
+    loop {
+        let el_opt = contents.next_elem() catch { _ => break }
+        let .Some(el) = el_opt else { break }
+
+        if (el.opt_field("musicCardShelfRenderer") catch { _ => .None }) is .Some(card) {
+            let card_title = match card.opt_field("title") catch { _ => .None } {
+                .Some(t) => read_runs_text(t)
+                .None => ""
+            }
+            let card_sub = match card.opt_field("subtitle") catch { _ => .None } {
+                .Some(s) => read_runs_text(s)
+                .None => ""
+            }
+            let card_thumb = match card.opt_field("thumbnail") catch { _ => .None } {
+                .Some(t) => read_thumbnail_url(t)
+                .None => ""
+            }
+            if (card.opt_field("title") catch { _ => .None }) is .Some(tc) {
+                if (tc.opt_field("runs") catch { _ => .None }) is .Some(runs_ro) {
+                    let runs = runs_ro
+                    if (runs.next_elem() catch { _ => .None }) is .Some(r0) {
+                        if (r0.opt_field("navigationEndpoint") catch { _ => .None }) is .Some(nav) {
+                            if (nav.opt_field("browseEndpoint") catch { _ => .None }) is .Some(be) {
+                                let bid = (be.opt_str("browseId") catch { _ => .None }) ?? ""
+                                if bid.starts_with("UC") && !card_title.is_empty() {
+                                    res.artists.push(ArtistSummary {
+                                        browse_id: bid
+                                        name: card_title
+                                        thumbnail_url: card_thumb
+                                        subscribers: card_sub
+                                    })
+                                } else if bid.starts_with("MPREb_") && !card_title.is_empty() {
+                                    res.albums.push(AlbumSummary {
+                                        browse_id: bid
+                                        title: card_title
+                                        artist: card_sub
+                                        thumbnail_url: card_thumb
+                                    })
+                                }
+                            } else if (nav.opt_field("watchEndpoint") catch { _ => .None }) is .Some(we) {
+                                let vid = (we.opt_str("videoId") catch { _ => .None }) ?? ""
+                                if !vid.is_empty() && !card_title.is_empty() {
+                                    let clean_artist = ""
+                                    let clean_dur: u64 = 0
+                                    for part in card_sub.split("•") {
+                                        let pt = part.trim()
+                                        if pt.is_empty() || pt == "Song" || pt == "Video" || pt == "Episode"
+                                            || pt.contains("views") || pt.contains("plays") {
+                                            continue
+                                        }
+                                        if pt.contains(":") {
+                                            let d = parse_duration_text(pt)
+                                            if d > 0 { clean_dur = d; continue }
+                                        }
+                                        if clean_artist.is_empty() { clean_artist = pt }
+                                    }
+                                    res.songs.push(Song {
+                                        id: vid
+                                        title: card_title
+                                        artist: if clean_artist.is_empty() { "YouTube Music" } else { clean_artist }
+                                        duration_sec: clean_dur
+                                        thumbnail_url: card_thumb
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (card.opt_field("contents") catch { _ => .None }) is .Some(cc_ro) {
+                let cc = cc_ro
+                loop {
+                    let co = cc.next_elem() catch { _ => break }
+                    let .Some(ci) = co else { break }
+                    if (ci.opt_field("musicResponsiveListItemRenderer") catch { _ => .None }) is .Some(rli) {
+                        if parse_responsive_item(rli) is .Some(item) {
+                            push_search_item(mut res, move item, false)
+                        }
+                    }
+                }
+            }
+        }
+
+        if (el.opt_field("musicShelfRenderer") catch { _ => .None }) is .Some(shelf) {
+            let shelf_title = match shelf.opt_field("title") catch { _ => .None } {
+                .Some(t) => read_runs_text(t)
+                .None => ""
+            }
+            let is_video_shelf = shelf_title == "Videos" || filter == .Videos
+            if (shelf.opt_field("contents") catch { _ => .None }) is .Some(sc_ro) {
+                let sc = sc_ro
+                loop {
+                    let it_opt = sc.next_elem() catch { _ => break }
+                    let .Some(it) = it_opt else { break }
+                    if (it.opt_field("musicResponsiveListItemRenderer") catch { _ => .None }) is .Some(rli) {
+                        if parse_responsive_item(rli) is .Some(item) {
+                            push_search_item(mut res, move item, is_video_shelf)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    res
+}
+
+priv fn push_search_item(mut res: SearchResults, move item: HomeItem, is_video: bool) {
+    match move item {
+        .Track { song } => {
+            if is_video { res.videos.push(move song) } else { res.songs.push(move song) }
+        }
+        .Album { album } => res.albums.push(move album)
+        .Artist { artist } => res.artists.push(move artist)
+        .Playlist { playlist } => res.playlists.push(move playlist)
+    }
+}
+
+pub fn fetch_search_suggestions(input: str, cookie: str) -> Vec<str> needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader } {
+    let q_json = std.json.encode<str>(input)
+    let body = "{\"context\":${ytm_web_context()},\"input\":${q_json}}"
+    let raw = ytm_post("music/get_search_suggestions", body, cookie)?
+    let out: Vec<str> = []
+    let c = std.json.Cursor.new(raw.view_of())
+    let contents_opt = c.opt_field("contents") catch { _ => return out }
+    let .Some(contents_ro) = contents_opt else { return out }
+    let contents = contents_ro
+    if (contents.next_elem() catch { _ => .None }) is .Some(sec0) {
+        if cursor_opt_path2(sec0, "searchSuggestionsSectionRenderer", "contents") is .Some(items_ro) {
+            let items = items_ro
+            loop {
+                let eo = items.next_elem() catch { _ => break }
+                let .Some(el) = eo else { break }
+                if cursor_opt_path2(el, "searchSuggestionRenderer", "suggestion") is .Some(sug) {
+                    let text = read_runs_text(sug)
+                    if !text.is_empty() { out.push(text) }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn fetch_album(browse_id: str, cookie: str) -> AlbumDetail needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader } {
+    let bid_json = std.json.encode<str>(browse_id)
+    let body = "{\"context\":${ytm_web_context()},\"browseId\":${bid_json}}"
+    let raw = ytm_post("browse", body, cookie)?
+    let c = std.json.Cursor.new(raw.view_of())
+
+    let title = "Album"
+    let artist = ""
+    let artist_id = ""
+    let year = ""
+    let thumb = ""
+    let songs: Vec<Song> = []
+
+    if cursor_opt_path2(c, "contents", "twoColumnBrowseResultsRenderer") is .Some(two_col) {
+        if (two_col.opt_field("tabs") catch { _ => .None }) is .Some(tabs_ro) {
+            let tabs = tabs_ro
+            if (tabs.next_elem() catch { _ => .None }) is .Some(t0) {
+                if cursor_opt_path3(t0, "tabRenderer", "content", "sectionListRenderer") is .Some(sl) {
+                    if (sl.opt_field("contents") catch { _ => .None }) is .Some(sc_ro) {
+                        let sc = sc_ro
+                        if (sc.next_elem() catch { _ => .None }) is .Some(h0) {
+                            let hdr_opt: Option<std.json.Cursor> = match (h0.opt_field("musicResponsiveHeaderRenderer") catch { _ => .None }) {
+                                .Some(h) => .Some(h)
+                                .None => h0.opt_field("musicEditablePlaylistDetailHeaderRenderer") catch { _ => .None }
+                            }
+                            if hdr_opt is .Some(hdr) {
+                                let eff_hdr = match cursor_opt_path2(hdr, "header", "musicResponsiveHeaderRenderer") {
+                                    .Some(inner) => inner
+                                    .None => hdr
+                                }
+                                if (eff_hdr.opt_field("title") catch { _ => .None }) is .Some(t) { title = read_runs_text(t) }
+                                if (eff_hdr.opt_field("thumbnail") catch { _ => .None }) is .Some(th) { thumb = read_thumbnail_url(th) }
+                                if (eff_hdr.opt_field("straplineTextOne") catch { _ => .None }) is .Some(st) {
+                                    artist = read_runs_text(st)
+                                    if (st.opt_field("runs") catch { _ => .None }) is .Some(runs_ro) {
+                                        let runs = runs_ro
+                                        if (runs.next_elem() catch { _ => .None }) is .Some(r0) {
+                                            if cursor_opt_path2(r0, "navigationEndpoint", "browseEndpoint") is .Some(be) {
+                                                artist_id = (be.opt_str("browseId") catch { _ => .None }) ?? ""
+                                            }
+                                        }
+                                    }
+                                }
+                                if (eff_hdr.opt_field("subtitle") catch { _ => .None }) is .Some(sub) {
+                                    let stxt = read_runs_text(sub)
+                                    let parts = stxt.split("•")
+                                    if parts.len() > 0 { year = parts[parts.len() - 1].trim() }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if cursor_opt_path2(two_col, "secondaryContents", "sectionListRenderer") is .Some(sec) {
+            if (sec.opt_field("contents") catch { _ => .None }) is .Some(sc_ro) {
+                let sc = sc_ro
+                loop {
+                    let eo = sc.next_elem() catch { _ => break }
+                    let .Some(el) = eo else { break }
+                    let shelf_opt = el.opt_field("musicShelfRenderer") catch { _ => .None }
+                    let pl_shelf_opt = el.opt_field("musicPlaylistShelfRenderer") catch { _ => .None }
+                    let list_c: Option<std.json.Cursor> = match shelf_opt {
+                        .Some(s) => s.opt_field("contents") catch { _ => .None }
+                        .None => match pl_shelf_opt {
+                            .Some(ps) => ps.opt_field("contents") catch { _ => .None }
+                            .None => .None
+                        }
+                    }
+                    if list_c is .Some(items_ro) {
+                        let items = items_ro
+                        loop {
+                            let io = items.next_elem() catch { _ => break }
+                            let .Some(it) = io else { break }
+                            if (it.opt_field("musicResponsiveListItemRenderer") catch { _ => .None }) is .Some(rli) {
+                                if parse_responsive_item(rli) is .Some(.Track { song }) {
+                                    let s = move song
+                                    if s.artist.is_empty() || s.artist == "YouTube Music" { s.artist = artist.clone() }
+                                    if s.artist_id.is_empty() { s.artist_id = artist_id.clone() }
+                                    if s.album.is_empty() { s.album = title.clone() }
+                                    if s.album_id.is_empty() { s.album_id = browse_id.clone() }
+                                    if s.thumbnail_url.is_empty() { s.thumbnail_url = thumb.clone() }
+                                    songs.push(move s)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    AlbumDetail {
+        album: AlbumSummary {
+            browse_id: browse_id.clone()
+            title
+            artist
+            artist_id
+            year
+            thumbnail_url: thumb
+        }
+        songs: move songs
+    }
+}
+
+pub fn fetch_artist(browse_id: str, cookie: str) -> ArtistDetail needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader } {
+    let bid_json = std.json.encode<str>(browse_id)
+    let body = "{\"context\":${ytm_web_context()},\"browseId\":${bid_json}}"
+    let raw = ytm_post("browse", body, cookie)?
+    let c = std.json.Cursor.new(raw.view_of())
+
+    let name = "Artist"
+    let thumb = ""
+    let desc = ""
+    let subs = ""
+    let songs: Vec<Song> = []
+    let albums: Vec<AlbumSummary> = []
+    let singles: Vec<AlbumSummary> = []
+    let related: Vec<ArtistSummary> = []
+
+    if (c.opt_field("header") catch { _ => .None }) is .Some(hdr) {
+        let imm = hdr.opt_field("musicImmersiveHeaderRenderer") catch { _ => .None }
+        let vis = hdr.opt_field("musicVisualHeaderRenderer") catch { _ => .None }
+        let chosen: Option<std.json.Cursor> = match imm {
+            .Some(x) => .Some(x)
+            .None => vis
+        }
+        if chosen is .Some(h) {
+            if (h.opt_field("title") catch { _ => .None }) is .Some(t) { name = read_runs_text(t) }
+            if (h.opt_field("description") catch { _ => .None }) is .Some(d) { desc = read_runs_text(d) }
+            if (h.opt_field("thumbnail") catch { _ => .None }) is .Some(th) { thumb = read_thumbnail_url(th) }
+            if thumb.is_empty() {
+                if (h.opt_field("foregroundThumbnail") catch { _ => .None }) is .Some(th) { thumb = read_thumbnail_url(th) }
+            }
+            if cursor_opt_path2(h, "subscriptionButton", "subscribeButtonRenderer") is .Some(sb) {
+                if (sb.opt_field("subscriberCountText") catch { _ => .None }) is .Some(st) {
+                    subs = read_runs_text(st)
+                }
+            }
+        }
+    }
+
+    if cursor_opt_path3(c, "contents", "singleColumnBrowseResultsRenderer", "tabs") is .Some(tabs_ro) {
+        let tabs = tabs_ro
+        if (tabs.next_elem() catch { _ => .None }) is .Some(t0) {
+            if cursor_opt_path3(t0, "tabRenderer", "content", "sectionListRenderer") is .Some(sl) {
+                if (sl.opt_field("contents") catch { _ => .None }) is .Some(sc_ro) {
+                    let sc = sc_ro
+                    loop {
+                        let eo = sc.next_elem() catch { _ => break }
+                        let .Some(el) = eo else { break }
+                        if (el.opt_field("musicShelfRenderer") catch { _ => .None }) is .Some(shelf) {
+                            if (shelf.opt_field("contents") catch { _ => .None }) is .Some(items_ro) {
+                                let items = items_ro
+                                loop {
+                                    let io = items.next_elem() catch { _ => break }
+                                    let .Some(it) = io else { break }
+                                    if (it.opt_field("musicResponsiveListItemRenderer") catch { _ => .None }) is .Some(rli) {
+                                        if parse_responsive_item(rli) is .Some(.Track { song }) {
+                                            let s = move song
+                                            if s.artist.is_empty() || s.artist == "YouTube Music" { s.artist = name.clone() }
+                                            if s.artist_id.is_empty() { s.artist_id = browse_id.clone() }
+                                            songs.push(move s)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (el.opt_field("musicCarouselShelfRenderer") catch { _ => .None }) is .Some(cs) {
+                            let ctitle = ""
+                            if cursor_opt_path2(cs, "header", "musicCarouselShelfBasicHeaderRenderer") is .Some(ch) {
+                                if (ch.opt_field("title") catch { _ => .None }) is .Some(t) { ctitle = read_runs_text(t) }
+                            }
+                            if (cs.opt_field("contents") catch { _ => .None }) is .Some(items_ro) {
+                                let items = items_ro
+                                loop {
+                                    let io = items.next_elem() catch { _ => break }
+                                    let .Some(it) = io else { break }
+                                    if (it.opt_field("musicTwoRowItemRenderer") catch { _ => .None }) is .Some(tri) {
+                                        if parse_two_row_item(tri) is .Some(parsed) {
+                                            match move parsed {
+                                                .Album { album } => {
+                                                    if ctitle.contains("Single") { singles.push(move album) } else { albums.push(move album) }
+                                                }
+                                                .Artist { artist } => related.push(move artist)
+                                                .Track { song } => songs.push(move song)
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ArtistDetail {
+        artist: ArtistSummary { browse_id: browse_id.clone(), name, thumbnail_url: thumb, subscribers: subs }
+        description: desc
+        songs: move songs
+        albums: move albums
+        singles: move singles
+        related: move related
+    }
+}
+
+pub fn fetch_playlist(playlist_id: str, cookie: str) -> PlaylistDetail needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader } {
+    let bid = if playlist_id.starts_with("VL") { playlist_id.clone() } else { "VL${playlist_id}" }
+    let detail = fetch_album(bid, cookie)?
+    PlaylistDetail {
+        playlist: PlaylistSummary {
+            id: playlist_id.clone()
+            title: detail.album.title
+            author: detail.album.artist
+            song_count: "${detail.songs.len()} songs"
+            thumbnail_url: detail.album.thumbnail_url
+            is_local: false
+        }
+        songs: move detail.songs
+    }
+}
+
+pub fn fetch_radio_queue(video_id: str, cookie: str) -> Vec<Song> needs { http.Client, std.sys.Clock } fails { http.ClientError, http.InvalidHeader } {
+    let vid_json = std.json.encode<str>(video_id)
+    let pl_json = std.json.encode<str>("RDAMVM${video_id}")
+    let body = "{\"context\":${ytm_web_context()},\"videoId\":${vid_json},\"playlistId\":${pl_json},\"isAudioOnly\":true}"
+    let raw = ytm_post("next", body, cookie)?
+    let out: Vec<Song> = []
+    let c = std.json.Cursor.new(raw.view_of())
+
+    let tabs_opt = cursor_opt_path3(c, "contents", "singleColumnMusicWatchNextResultsRenderer", "tabbedRenderer")
+    let .Some(tr) = tabs_opt else { return out }
+    let wt_opt = cursor_opt_path2(tr, "watchNextTabbedResultsRenderer", "tabs")
+    let .Some(tabs_ro) = wt_opt else { return out }
+    let tabs = tabs_ro
+    let t0_opt = tabs.next_elem() catch { _ => return out }
+    let .Some(t0) = t0_opt else { return out }
+    let pq_opt = cursor_opt_path3(t0, "tabRenderer", "content", "musicQueueRenderer")
+    let .Some(mqr) = pq_opt else { return out }
+    let contents_opt = cursor_opt_path3(mqr, "content", "playlistPanelRenderer", "contents")
+    let .Some(items_ro) = contents_opt else { return out }
+    let items = items_ro
+
+    loop {
+        let eo = items.next_elem() catch { _ => break }
+        let .Some(el) = eo else { break }
+        if (el.opt_field("playlistPanelVideoRenderer") catch { _ => .None }) is .Some(pvr) {
+            let vid = (pvr.opt_str("videoId") catch { _ => .None }) ?? ""
+            if vid.is_empty() || vid == video_id { continue }
+            let title = match pvr.opt_field("title") catch { _ => .None } {
+                .Some(t) => read_runs_text(t)
+                .None => ""
+            }
+            let artist = match pvr.opt_field("longBylineText") catch { _ => .None } {
+                .Some(b) => read_first_run_text(b)
+                .None => ""
+            }
+            let dur_txt = match pvr.opt_field("lengthText") catch { _ => .None } {
+                .Some(l) => read_runs_text(l)
+                .None => ""
+            }
+            let thumb = match pvr.opt_field("thumbnail") catch { _ => .None } {
+                .Some(th) => read_thumbnail_url(th)
+                .None => ""
+            }
+            if !title.is_empty() {
+                out.push(Song {
+                    id: vid
+                    title
+                    artist: if artist.is_empty() { "YouTube Music" } else { artist }
+                    duration_sec: parse_duration_text(dur_txt)
+                    thumbnail_url: thumb
+                })
+            }
+        }
+    }
+    out
+}
+
+pub fn resolve_stream_url(
+    video_id: str,
+    quality: AudioQuality,
+    cookie: str,
+) -> str needs { http.Client, std.sys.Process, std.sys.Clock } {
+    let direct = try_innertube_player_stream(video_id, quality, cookie)
+    if !direct.is_empty() { return direct }
+
+    let fmt = match quality {
+        .High => "bestaudio[ext=m4a]/bestaudio/best"
+        .Medium => "bestaudio[abr<=160]/bestaudio/best"
+        .Low => "worstaudio/bestaudio"
+    }
+    let watch_url = "https://music.youtube.com/watch?v=${video_id}"
+    let cmd = std.sys.command("python")
+    cmd.args = ["-m", "yt_dlp", "-f", fmt, "-g", "--no-playlist", "--no-warnings", watch_url]
+    cmd.timeout_ns = 20_000_000_000u64
+    let out_str = try {
+        let out = std.sys.Process.run(cmd)?
+        out.stdout
+    } catch { _ => "" }
+
+    for line in out_str.lines() {
+        let t = line.trim()
+        if t.starts_with("http://") || t.starts_with("https://") {
+            return t
+        }
+    }
+    ""
+}
+
+priv fn try_innertube_player_stream(video_id: str, quality: AudioQuality, cookie: str) -> str needs { http.Client, std.sys.Clock } {
+    let vid_json = std.json.encode<str>(video_id)
+    let body = "{\"context\":{\"client\":{\"clientName\":\"ANDROID_VR\",\"clientVersion\":\"1.60.19\",\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\",\"osName\":\"Android\",\"osVersion\":\"12L\",\"hl\":\"en\",\"gl\":\"US\"}},\"videoId\":${vid_json},\"contentCheckOk\":true,\"racyCheckOk\":true}"
+    let raw = try {
+        let req = http.ClientRequest.post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .with_header("User-Agent", "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip")?
+            .with_header("X-YouTube-Client-Name", "28")?
+            .with_header("X-YouTube-Client-Version", "1.60.19")?
+            .with_timeout(http.ClientTimeout { total_ms: 8_000 })
+            .with_json_body(body)
+        let req2 = if !cookie.is_empty() { req.with_header("Cookie", cookie)? } else { move req }
+        let resp = http.Client.execute(req2)?.filter_status_ok()?
+        let v: Vec<u8> = []
+        v.push_bytes(resp.bytes())
+        v
+    } catch { _ => return "" }
+
+    let c = std.json.Cursor.new(raw.view_of())
+    let fmts_opt = cursor_opt_path2(c, "streamingData", "adaptiveFormats")
+    let .Some(fmts_ro) = fmts_opt else { return "" }
+    let fmts = fmts_ro
+
+    let best_url = ""
+    let best_score: u64 = 0
+    loop {
+        let eo = fmts.next_elem() catch { _ => break }
+        let .Some(el) = eo else { break }
+        let mime = (el.opt_str("mimeType") catch { _ => .None }) ?? ""
+        if !mime.starts_with("audio/") { continue }
+        let url = (el.opt_str("url") catch { _ => .None }) ?? ""
+        if url.is_empty() { continue }
+        let bitrate = (el.opt_u64("bitrate") catch { _ => .None }) ?? 0u64
+        let score: u64 = match quality {
+            .High => bitrate
+            .Medium => if bitrate <= 165_000 { bitrate + 500_000 } else { 165_000 }
+            .Low => if bitrate > 0 { 1_000_000u64 - std.num.min<u64>(bitrate, 999_999u64) } else { 1 }
+        }
+        if best_url.is_empty() || score > best_score {
+            best_url = url
+            best_score = score
+        }
+    }
+    best_url
+}
+
+pub fn download_track_offline(
+    video_id: str,
+    dest_path: str,
+    quality: AudioQuality,
+    cookie: str,
+) -> bool needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let stream_url = resolve_stream_url(video_id, quality, cookie)
+    if stream_url.is_empty() { return false }
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-y", "-hide_banner", "-loglevel", "error", "-i", stream_url, "-vn", "-c:a", "aac", "-b:a", "192k", dest_path.clone()]
+    cmd.timeout_ns = 120_000_000_000u64
+    let ok = try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch { _ => false }
+    ok && (std.sys.Fs.exists(dest_path) catch { _ => false })
+}
+
+/// Scans a local folder on Windows for audio files (MP3, FLAC, M4A, WAV, OGG, OPUS, AAC) for Maple's "On this computer" tab.
+pub fn scan_local_music_dir(dir: str) -> Vec<Song> needs { std.sys.Fs } {
+    let out: Vec<Song> = []
+    if dir.is_empty() { return out }
+    let entries = std.sys.Fs.list(dir) catch { _ => return out }
+    for entry in entries {
+        let nm = entry.name.clone()
+        let lower = ascii_lower(nm)
+        let is_audio = lower.ends_with(".mp3") || lower.ends_with(".flac") || lower.ends_with(".m4a")
+            || lower.ends_with(".wav") || lower.ends_with(".ogg") || lower.ends_with(".opus")
+            || lower.ends_with(".aac")
+        if is_audio {
+            let full = std.path.join(dir, nm)
+            let stem = strip_ext(nm)
+            let artist = "Local file"
+            let title = stem.clone()
+            if (try stem.find(" - ")) is .Ok(dash) {
+                if dash > 0 && dash + 3 < stem.len() {
+                    artist = stem[0..dash].trim()
+                    title = stem[(dash + 3)..stem.len()].trim()
+                }
+            }
+            out.push(Song {
+                id: "local:${full}"
+                title
+                artist
+                album: "On this computer"
+                downloaded: true
+                in_library: true
+                local_path: full
+            })
+        }
+    }
+    out
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch >= 65u8 && ch <= 90u8 { out.push_byte(ch + 32u8) } else { out.push_byte(ch) }
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+priv fn strip_ext(name: str) -> str {
+    let b = std.bytes.of_str(name)
+    let dot: Option<u64> = .None
+    for i in 0..b.len() {
+        if b[i] == 46u8 { dot = .Some(i) }
+    }
+    match dot {
+        .Some(idx) => if idx > 0 { name[0..idx].clone() } else { name.clone() }
+        .None => name.clone()
+    }
+}

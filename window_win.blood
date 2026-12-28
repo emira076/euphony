@@ -1,0 +1,41 @@
+namespace innertune
+
+shareable extern service WindowNative {
+    fn apply_frameless() -> i32 = "it_win_apply_frameless"
+    fn set_ambient(is_ambient: i32) = "it_win_set_ambient"
+    fn minimize() = "it_win_minimize"
+    fn toggle_maximize() = "it_win_toggle_maximize"
+    fn is_maximized() -> i32 = "it_win_is_maximized"
+    fn close() = "it_win_close"
+    fn poll_nav() -> i32 = "it_win_poll_nav"
+}
+
+pub fn win_apply_frameless() -> bool needs { WindowNative } {
+    WindowNative.apply_frameless() != 0i32
+}
+
+pub fn win_set_ambient(is_ambient: bool) needs { WindowNative } {
+    WindowNative.set_ambient(if is_ambient { 1i32 } else { 0i32 })
+}
+
+pub fn win_minimize() needs { WindowNative } {
+    WindowNative.minimize()
+}
+
+pub fn win_toggle_maximize() needs { WindowNative } {
+    WindowNative.toggle_maximize()
+}
+
+pub fn win_is_maximized() -> bool needs { WindowNative } {
+    WindowNative.is_maximized() != 0i32
+}
+
+pub fn win_close() needs { WindowNative } {
+    WindowNative.close()
+}
+
+/// Polls pending Mouse 4 / Mouse 5 (`WM_XBUTTONDOWN` / `WM_APPCOMMAND`) navigation events.
+/// Returns `-1` for Back, `1` for Forward, `0` if none pending.
+pub fn win_poll_nav() -> i32 needs { WindowNative } {
+    WindowNative.poll_nav()
+}

@@ -1,0 +1,32 @@
+# Blood build & compiler caches
+.blood/
+target/
+*.exe
+*.pdb
+*.obj
+*.lib
+*.ilk
+
+# Local QA renders & scratch outputs
+qa_renders/
+qa_renders_maple/
+qa_renders_v2/
+qa_renders_v3/
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.t128
+*.t224
+
+# Python cache
+__pycache__/
+*.pyc
+.venv/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+AGENTS.md

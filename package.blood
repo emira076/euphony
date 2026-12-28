@@ -1,0 +1,30 @@
+Package {
+    name: "innertune"
+    version: "0.1.0"
+    entry: "innertune.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "image", source: .Blood },
+        Dep { name: "color", source: .Blood },
+        Dep { name: "motion", source: .Blood },
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] },
+        Grant { via: ["http", "tls"], caps: [.Fs] },
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] },
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] },
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["it_audio_*", "it_discord_*", "it_win_*"]
+        windows: Link {
+            c_sources: ["native/audio_win.c", "native/discord_win.c", "native/window_win.c"]
+            c_flags: ["-std=c11", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
+            libs: ["winmm", "kernel32", "user32", "dwmapi"]
+        }
+    } }
+}

@@ -1,0 +1,127 @@
+namespace innertune
+
+shareable extern service AudioNative {
+    fn init() -> i32 = "it_audio_init"
+    fn shutdown() = "it_audio_shutdown"
+    fn stop() = "it_audio_stop"
+    fn play(
+        url: [u8],
+        seek_ms: i64,
+        tempo: f32,
+        pitch_semitones: f32,
+        skip_silence: i32,
+        normalize: i32,
+        volume: f32,
+        eq_preset: i32,
+        eq_bass_db: f32,
+        eq_treble_db: f32,
+        buffer_frames: i32,
+    ) -> i32 = "it_audio_play"
+    fn pause() = "it_audio_pause"
+    fn resume() = "it_audio_resume"
+    fn set_volume(vol: f32) = "it_audio_set_volume"
+    fn get_state() -> i32 = "it_audio_get_state"
+    fn get_pos_ms() -> i64 = "it_audio_get_pos_ms"
+    fn get_band(index: i32) -> f32 = "it_audio_get_band"
+}
+
+@derive(Copy, Eq, Show)
+pub enum AudioState {
+    Stopped
+    Buffering
+    Playing
+    Paused
+    Ended
+    Error
+}
+
+pub fn audio_init() needs { AudioNative } {
+    let _ = AudioNative.init()
+}
+
+pub fn audio_shutdown() needs { AudioNative } {
+    AudioNative.shutdown()
+}
+
+pub fn audio_stop() needs { AudioNative } {
+    AudioNative.stop()
+}
+
+pub fn eq_preset_to_i32(preset: EqPreset) -> i32 {
+    match preset {
+        .Flat => 0i32
+        .BassBoost => 1i32
+        .Vocal => 2i32
+        .Rock => 3i32
+        .Electronic => 4i32
+        .Jazz => 5i32
+        .Acoustic => 6i32
+    }
+}
+
+pub fn audio_play(
+    url: str,
+    seek_ms: i64,
+    tempo: f32,
+    pitch: f32,
+    skip_silence: bool,
+    normalize: bool,
+    volume: f32,
+    eq_preset: EqPreset,
+    eq_bass_db: f32,
+    eq_treble_db: f32,
+    buffer_frames: u64,
+) -> bool needs { AudioNative } {
+    let bytes = std.bytes.of_str(url)
+    let rc = AudioNative.play(
+        bytes.view_of(),
+        seek_ms,
+        tempo,
+        pitch,
+        if skip_silence { 1i32 } else { 0i32 },
+        if normalize { 1i32 } else { 0i32 },
+        volume,
+        eq_preset_to_i32(eq_preset),
+        eq_bass_db,
+        eq_treble_db,
+        buffer_frames.to_i32(),
+    )
+    rc == 0i32
+}
+
+pub fn audio_pause() needs { AudioNative } {
+    AudioNative.pause()
+}
+
+pub fn audio_resume() needs { AudioNative } {
+    AudioNative.resume()
+}
+
+pub fn audio_set_volume(vol: f32) needs { AudioNative } {
+    AudioNative.set_volume(vol)
+}
+
+pub fn audio_state() -> AudioState needs { AudioNative } {
+    match AudioNative.get_state() {
+        1i32 => .Buffering
+        2i32 => .Playing
+        3i32 => .Paused
+        4i32 => .Ended
+        5i32 => .Error
+        _ => .Stopped
+    }
+}
+
+pub fn audio_pos_ms() -> i64 needs { AudioNative } {
+    AudioNative.get_pos_ms()
+}
+
+pub fn audio_bands() -> [f32; 5] needs { AudioNative } {
+    [
+        AudioNative.get_band(0i32),
+        AudioNative.get_band(1i32),
+        AudioNative.get_band(2i32),
+        AudioNative.get_band(3i32),
+        AudioNative.get_band(4i32),
+    ]
+}

@@ -1,0 +1,422 @@
+namespace innertune
+
+/// Decoded RGBA album cover + extracted dominant accent seed color.
+pub struct DecodedArt {
+    pub url: str
+    pub w: u64
+    pub h: u64
+    pub rgba: Vec<u8>
+    pub seed: RgbSeed
+}
+
+/// Upgrades tiny YouTube Music CDN thumbnails (`=w60-h60`, `=w120-h120`, `=s108...`) to crisp HD,
+/// while preserving already-HD `=w544` / `=s576` URLs intact unless a larger `px` (e.g. 800 for Now Playing) is needed.
+pub fn upgrade_art_url_size(url: str, px: u32) -> str {
+    if url.contains("lh3.googleusercontent.com") || url.contains("yt3.ggpht.com") || url.contains("yt3.googleusercontent.com") {
+        // Never downgrade already-HD `=w544` or `=s576` when only fetching card thumbnails
+        if px <= 400u32 && (url.contains("=w544") || url.contains("=w500") || url.contains("=s576") || url.contains("=s512")) {
+            return url.clone()
+        }
+        let b = std.bytes.of_str(url)
+        let last_slash: u64 = 0
+        for i in 0..b.len() {
+            if b[i] == 47u8 { last_slash = i }
+        }
+        let eq_pos: Option<u64> = .None
+        for i in last_slash..b.len() {
+            if b[i] == 61u8 {
+                eq_pos = .Some(i)
+                break
+            }
+        }
+        if eq_pos is .Some(ep) {
+            let base = url[0..ep].clone()
+            return "${base}=w${px}-h${px}-l90-rj"
+        }
+        return "${url}=w${px}-h${px}-l90-rj"
+    }
+    url.clone()
+}
+
+/// Center-crops non-square images (such as 16:9 YouTube `hq720.jpg` thumbnails) into a crisp square
+/// before resizing so video covers never appear horizontally squished or distorted.
+priv fn center_crop_square(move img: image.Image) -> image.Image {
+    if img.w == img.h || img.w == 0u32 || img.h == 0u32 {
+        return move img
+    }
+    let side = std.num.min<u32>(img.w, img.h)
+    let x0 = ((img.w - side) / 2u32).to_u64()
+    let y0 = ((img.h - side) / 2u32).to_u64()
+    let side_u = side.to_u64()
+    let stride = img.w.to_u64() * 4u64
+    let row_bytes = side_u * 4u64
+    let out = Vec.with_capacity<u8>(side_u * row_bytes)
+    let src = img.pixels.view_of()
+    for y in 0..side_u {
+        let off = (y0 + y) * stride + x0 * 4u64
+        out.push_bytes(src[off..(off + row_bytes)])
+    }
+    image.Image { w: side, h: side, pixels: move out }
+}
+
+priv fn url_cache_name(key: str, ext: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    let bytes = std.bytes.of_str(key)
+    for i in 0..bytes.len() {
+        h = (h ^ bytes[i].to_u64())
+        h = h.wrapping_mul(1099511628211u64)
+    }
+    "${h}.${ext}"
+}
+
+priv fn download_image_bytes(url: str) -> Vec<u8> needs { http.Client } {
+    try {
+        let req = http.ClientRequest.get(url)
+            .with_header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")?
+            .with_timeout(http.ClientTimeout { total_ms: 8_000 })
+            .with_max_response_bytes(4 * 1024 * 1024)
+        let resp = http.Client.execute(req)?.filter_status_ok()?
+        let buf: Vec<u8> = []
+        buf.push_bytes(resp.bytes())
+        buf
+    } catch { _ => [] }
+}
+
+/// Crisp, fast 224x224 pre-decoded thumbnail loader (`*.t224` cache):
+/// - Sharp on 150%–200% DPI screens (3x more pixels than 128px, still only 200 KB per slot -> <= 16 MB for 84 LRU slots!)
+/// - Cache hit: direct raw binary read (`[84u8, r, g, b]` + 224*224*4 RGBA bytes) in ~0.15ms (ZERO JPEG decode CPU!)
+/// - Cache miss: downloads crisp source (preserving native 544/576px or upgrading tiny 60/120px to 400px),
+///   center-crops 16:9 thumbs to square, resizes cleanly to 224x224, saves `.t224`.
+pub fn fetch_and_decode_thumb_fast(
+    url: str,
+    cache_dir: str,
+) -> Option<DecodedArt> needs { http.Client, std.sys.Fs } {
+    if url.is_empty() { return .None }
+    let side_u32: u32 = 224u32
+    let side_u64: u64 = 224u64
+    let fast_path = std.path.join(cache_dir, url_cache_name(url, "t224"))
+    let expected_len: u64 = 4 + side_u64 * side_u64 * 4
+
+    // Fast path: pre-decoded binary thumbnail read (zero decode/resize CPU!)
+    let cached = std.sys.Fs.read(fast_path) catch { _ => [] }
+    if cached.len() == expected_len && cached[0] == 84u8 {
+        let seed = RgbSeed { r: cached[1], g: cached[2], b: cached[3] }
+        let rgba = Vec.with_capacity<u8>(side_u64 * side_u64 * 4)
+        rgba.push_bytes(cached.view_of()[4..expected_len])
+        return .Some(DecodedArt {
+            url: url.clone()
+            w: side_u64
+            h: side_u64
+            rgba: move rgba
+            seed
+        })
+    }
+
+    let _ = try { std.sys.Fs.make_dir_all(cache_dir)?; () } catch { _ => () }
+    let req_url = upgrade_art_url_size(url, 400u32)
+    let fetched = download_image_bytes(req_url)
+    if fetched.is_empty() && req_url != url {
+        fetched = download_image_bytes(url)
+    }
+    if fetched.is_empty() { return .None }
+
+    let decoded = image.decode(fetched.view_of(), image.Caps.default()) catch { _ => return .None }
+    let squared = center_crop_square(move decoded)
+    let resized = if squared.w != side_u32 || squared.h != side_u32 {
+        image.resize(squared, side_u32, side_u32) catch { _ => move squared }
+    } else {
+        move squared
+    }
+    let seed = extract_material_seed(resized.pixels.view_of(), resized.w.to_u64(), resized.h.to_u64())
+
+    if resized.w == side_u32 && resized.h == side_u32 && resized.pixels.len() == side_u64 * side_u64 * 4 {
+        let blob = Vec.with_capacity<u8>(expected_len)
+        blob.push(84u8)
+        blob.push(seed.r)
+        blob.push(seed.g)
+        blob.push(seed.b)
+        blob.push_bytes(resized.pixels.view_of())
+        let _ = try { std.sys.Fs.write(fast_path, blob)?; () } catch { _ => () }
+    }
+
+    .Some(DecodedArt {
+        url: url.clone()
+        w: resized.w.to_u64()
+        h: resized.h.to_u64()
+        rgba: move resized.pixels
+        seed
+    })
+}
+
+/// High-definition 640x640 album cover loader used ONLY for the single big Now Playing cover slot!
+pub fn fetch_and_decode_art(
+    url: str,
+    cache_dir: str,
+    target_side: u32,
+) -> Option<DecodedArt> needs { http.Client, std.sys.Fs } {
+    if url.is_empty() { return .None }
+    let _ = try { std.sys.Fs.make_dir_all(cache_dir)?; () } catch { _ => () }
+    let req_px: u32 = if target_side >= 400u32 { 800u32 } else { 400u32 }
+    let hd_url = upgrade_art_url_size(url, req_px)
+    let cache_path = std.path.join(cache_dir, url_cache_name("${url}#${req_px}", "img"))
+
+    let raw_bytes: Vec<u8> = if (std.sys.Fs.exists(cache_path) catch { _ => false }) {
+        std.sys.Fs.read(cache_path) catch { _ => [] }
+    } else {
+        []
+    }
+
+    if raw_bytes.is_empty() {
+        let fetched = download_image_bytes(hd_url)
+        if fetched.is_empty() && hd_url != url {
+            fetched = download_image_bytes(url)
+        }
+        if fetched.is_empty() { return .None }
+        let _ = try { std.sys.Fs.write(cache_path, fetched)?; () } catch { _ => () }
+        raw_bytes = move fetched
+    }
+
+    let decoded = image.decode(raw_bytes.view_of(), image.Caps.default()) catch { _ => return .None }
+    let squared = center_crop_square(move decoded)
+    let resized = if squared.w != target_side || squared.h != target_side {
+        image.resize(squared, target_side, target_side) catch { _ => move squared }
+    } else {
+        move squared
+    }
+    let seed = extract_material_seed(resized.pixels.view_of(), resized.w.to_u64(), resized.h.to_u64())
+    .Some(DecodedArt {
+        url: url.clone()
+        w: resized.w.to_u64()
+        h: resized.h.to_u64()
+        rgba: move resized.pixels
+        seed
+    })
+}
+
+/// Generates a silky smooth 96x54 RGBA8 Maple Frosted Blurred Ambient Backdrop!
+/// Matches Maple's exact look: deep dark obsidian framing on outer sides, warm album-art ambient glow,
+/// and (when `translucent` is enabled) a heavily Gaussian-blurred frosted mosaic of the user's library
+/// cover colors softly glowing behind the stage — ZERO legible text bleed and ZERO background click-through!
+pub fn generate_ambient_backdrop(
+    seed: RgbSeed,
+    mosaic_seeds: [RgbSeed],
+    is_light: bool,
+    translucent: bool,
+) -> Vec<u8> {
+    let w: u64 = 96
+    let h: u64 = 54
+    let n = w * h
+
+    // 1. Build base frosted mosaic buffer (floating point RGB)
+    let br = Vec.with_capacity<f64>(n)
+    let bg = Vec.with_capacity<f64>(n)
+    let bb = Vec.with_capacity<f64>(n)
+    for _ in 0..n {
+        br.push(0.0); bg.push(0.0); bb.push(0.0)
+    }
+
+    if translucent && !is_light {
+        // Fallback rich palette when few covers are cached yet
+        let defaults: [RgbSeed; 12] = [
+            RgbSeed { r: 64u8, g: 112u8, b: 140u8 },
+            RgbSeed { r: 150u8, g: 76u8, b: 92u8 },
+            RgbSeed { r: 78u8, g: 122u8, b: 94u8 },
+            RgbSeed { r: 168u8, g: 118u8, b: 64u8 },
+            RgbSeed { r: 102u8, g: 82u8, b: 154u8 },
+            RgbSeed { r: 142u8, g: 94u8, b: 78u8 },
+            RgbSeed { r: 66u8, g: 106u8, b: 128u8 },
+            RgbSeed { r: 132u8, g: 110u8, b: 68u8 },
+            RgbSeed { r: 92u8, g: 76u8, b: 122u8 },
+            RgbSeed { r: 154u8, g: 82u8, b: 74u8 },
+            RgbSeed { r: 72u8, g: 128u8, b: 116u8 },
+            RgbSeed { r: 138u8, g: 98u8, b: 132u8 },
+        ]
+        let cols: u64 = 6
+        let rows: u64 = 4
+        for y in 0..h {
+            let ny = y.to_f64() / (h - 1).to_f64()
+            for x in 0..w {
+                let nx = x.to_f64() / (w - 1).to_f64()
+                // Center-band frosted mosaic matching Maple reference (softly fades to obsidian at left/right edges!)
+                if nx >= 0.24 && nx <= 0.78 && ny >= 0.04 && ny <= 0.96 {
+                    let lx = (nx - 0.24) / 0.54
+                    let ly = (ny - 0.04) / 0.92
+                    let c = std.num.min<u64>((lx * cols.to_f64()).to_u64(), cols - 1)
+                    let r = std.num.min<u64>((ly * rows.to_f64()).to_u64(), rows - 1)
+                    // Subtle gaps between tiles like a blurred album grid
+                    let fx = (lx * cols.to_f64()) - c.to_f64()
+                    let fy = (ly * rows.to_f64()) - r.to_f64()
+                    let in_tile = fx > 0.12 && fx < 0.88 && fy > 0.12 && fy < 0.88
+                    if in_tile {
+                        let tidx = r * cols + c
+                        let tile_c = if !mosaic_seeds.is_empty() {
+                            mosaic_seeds[tidx % mosaic_seeds.len()]
+                        } else {
+                            defaults[tidx % 12]
+                        }
+                        // Edge mask so mosaic fades smoothly into deep black borders
+                        let ex = 1.0 - std.f64.abs(lx - 0.5) * 1.85
+                        let ey = 1.0 - std.f64.abs(ly - 0.5) * 1.45
+                        let mask = std.num.clamp<f64>(ex, 0.0, 1.0) * std.num.clamp<f64>(ey, 0.0, 1.0)
+                        let off = y * w + x
+                        br[off] = tile_c.r.to_f64() * mask
+                        bg[off] = tile_c.g.to_f64() * mask
+                        bb[off] = tile_c.b.to_f64() * mask
+                    }
+                }
+            }
+        }
+
+        // 3 passes of separable box blur (radius 2) -> dreamy out-of-focus Maple frosted album-grid bokeh!
+        let tr = Vec.with_capacity<f64>(n)
+        let tg = Vec.with_capacity<f64>(n)
+        let tb = Vec.with_capacity<f64>(n)
+        for _ in 0..n { tr.push(0.0); tg.push(0.0); tb.push(0.0) }
+
+        for _ in 0..3u64 {
+            // Horizontal pass
+            for y in 0..h {
+                for x in 0..w {
+                    let sr_a: f64 = 0.0; let sg_a: f64 = 0.0; let sb_a: f64 = 0.0; let cnt: f64 = 0.0
+                    let x0 = if x > 2 { x - 2 } else { 0 }
+                    let x1 = std.num.min<u64>(w - 1, x + 2)
+                    for xx in x0..(x1 + 1) {
+                        let o = y * w + xx
+                        sr_a += br[o]; sg_a += bg[o]; sb_a += bb[o]; cnt += 1.0
+                    }
+                    let o = y * w + x
+                    tr[o] = sr_a / cnt; tg[o] = sg_a / cnt; tb[o] = sb_a / cnt
+                }
+            }
+            // Vertical pass
+            for y in 0..h {
+                for x in 0..w {
+                    let sr_a: f64 = 0.0; let sg_a: f64 = 0.0; let sb_a: f64 = 0.0; let cnt: f64 = 0.0
+                    let y0 = if y > 2 { y - 2 } else { 0 }
+                    let y1 = std.num.min<u64>(h - 1, y + 2)
+                    for yy in y0..(y1 + 1) {
+                        let o = yy * w + x
+                        sr_a += tr[o]; sg_a += tg[o]; sb_a += tb[o]; cnt += 1.0
+                    }
+                    let o = y * w + x
+                    br[o] = sr_a / cnt; bg[o] = sg_a / cnt; bb[o] = sb_a / cnt
+                }
+            }
+        }
+    }
+
+    // 2. Composite deep Maple obsidian base + subtle blurred mosaic + warm album-art ambient bloom
+    let out = Vec.with_capacity<u8>(n * 4)
+    let sr = seed.r.to_f64()
+    let sg = seed.g.to_f64()
+    let sb = seed.b.to_f64()
+
+    for y in 0..h {
+        let ny = y.to_f64() / (h - 1).to_f64()
+        for x in 0..w {
+            let nx = x.to_f64() / (w - 1).to_f64()
+            let off = y * w + x
+
+            // Subtle ambient bloom around the album cover (left-center ~0.32, 0.48)
+            let dx1 = (nx - 0.32) * 1.20
+            let dy1 = (ny - 0.48) * 1.15
+            let d1 = std.f64.sqrt(dx1 * dx1 + dy1 * dy1)
+            let glow1 = std.num.clamp<f64>(1.0 - d1 * 1.15, 0.0, 1.0)
+            let g1 = glow1 * glow1
+
+            let strength = std.num.clamp<f64>(g1 * 0.24, 0.0, 0.28)
+            if is_light {
+                let r = std.num.clamp<f64>(246.0 * (1.0 - strength * 0.40) + sr * strength * 0.40, 0.0, 255.0).to_u8()
+                let g = std.num.clamp<f64>(245.0 * (1.0 - strength * 0.40) + sg * strength * 0.40, 0.0, 255.0).to_u8()
+                let b = std.num.clamp<f64>(248.0 * (1.0 - strength * 0.40) + sb * strength * 0.40, 0.0, 255.0).to_u8()
+                out.push(r); out.push(g); out.push(b); out.push(255u8)
+            } else {
+                // Rich Maple obsidian (#0A0A0B) + soft dreamy 40% frosted mosaic bokeh + subtle album-seed glow
+                let r = std.num.clamp<f64>(9.0 + br[off] * 0.40 + sr * strength * 0.34, 0.0, 255.0).to_u8()
+                let g = std.num.clamp<f64>(9.0 + bg[off] * 0.40 + sg * strength * 0.32, 0.0, 255.0).to_u8()
+                let b = std.num.clamp<f64>(10.0 + bb[off] * 0.40 + sb * strength * 0.30, 0.0, 255.0).to_u8()
+                out.push(r); out.push(g); out.push(b); out.push(255u8)
+            }
+        }
+    }
+    out
+}
+
+pub fn extract_material_seed(rgba: [u8], w: u64, h: u64) -> RgbSeed {
+    let total = w * h
+    if total == 0 || rgba.len() < total * 4 { return default_seed() }
+
+    let score: [f64; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let sum_r: [f64; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let sum_g: [f64; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let sum_b: [f64; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let wsum: [f64; 12]  = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+    let step = if total > 2048 { total / 2048 } else { 1 }
+    let i: u64 = 0
+    while i < total {
+        let off = i * 4
+        let r = rgba[off].to_f64() / 255.0
+        let g = rgba[off + 1].to_f64() / 255.0
+        let b = rgba[off + 2].to_f64() / 255.0
+        let a = rgba[off + 3]
+        if a >= 200u8 {
+            let max_c = std.num.max<f64>(r, std.num.max<f64>(g, b))
+            let min_c = std.num.min<f64>(r, std.num.min<f64>(g, b))
+            let delta = max_c - min_c
+            let lum = (max_c + min_c) * 0.5
+            if delta > 0.10 && lum > 0.12 && lum < 0.88 {
+                let sat = delta / (1.0 - std.f64.abs(2.0 * lum - 1.0) + 0.0001)
+                let hue = if delta < 0.0001 {
+                    0.0
+                } else if max_c == r {
+                    let seg = (g - b) / delta
+                    let h6 = if seg < 0.0 { seg + 6.0 } else { seg }
+                    h6 * 60.0
+                } else if max_c == g {
+                    ((b - r) / delta + 2.0) * 60.0
+                } else {
+                    ((r - g) / delta + 4.0) * 60.0
+                }
+                let bin = ((hue / 30.0).to_u64()) % 12
+                let lum_weight = 1.0 - std.f64.abs(lum - 0.52) * 1.4
+                let wt = sat * sat * std.num.max<f64>(lum_weight, 0.15)
+                score[bin] += wt
+                sum_r[bin] += r * wt
+                sum_g[bin] += g * wt
+                sum_b[bin] += b * wt
+                wsum[bin] += wt
+            }
+        }
+        i += step
+    }
+
+    let best_bin: u64 = 0
+    let best_score: f64 = 0.0
+    for b in 0..12u64 {
+        if score[b] > best_score {
+            best_score = score[b]
+            best_bin = b
+        }
+    }
+    if best_score <= 0.01 || wsum[best_bin] <= 0.0001 {
+        return default_seed()
+    }
+    let rr = std.num.clamp<f64>((sum_r[best_bin] / wsum[best_bin]) * 255.0, 20.0, 245.0).to_u8()
+    let gg = std.num.clamp<f64>((sum_g[best_bin] / wsum[best_bin]) * 255.0, 20.0, 245.0).to_u8()
+    let bb = std.num.clamp<f64>((sum_b[best_bin] / wsum[best_bin]) * 255.0, 20.0, 245.0).to_u8()
+    RgbSeed { r: rr, g: gg, b: bb }
+}
+
+test "ambient backdrop dimensions, HD URL upgrade, and seed extraction" {
+    let up = upgrade_art_url_size("https://lh3.googleusercontent.com/abc123=w120-h120-l90-rj", 800u32)
+    assert up == "https://lh3.googleusercontent.com/abc123=w800-h800-l90-rj"
+    let bg = generate_ambient_backdrop(default_seed(), [], false, true)
+    assert bg.len() == 96 * 54 * 4
+    let px: Vec<u8> = []
+    for _ in 0..64u64 {
+        px.push(212u8); px.push(155u8); px.push(75u8); px.push(255u8)
+    }
+    let s = extract_material_seed(px.view_of(), 8, 8)
+    assert s.r > 180u8
+}

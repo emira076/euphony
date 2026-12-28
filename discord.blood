@@ -1,0 +1,149 @@
+namespace innertune
+
+pub const DEFAULT_DISCORD_CLIENT_ID: str = "834475359071633499"
+
+shareable extern service DiscordNative {
+    fn init() -> i32 = "it_discord_init"
+    fn shutdown() = "it_discord_shutdown"
+    fn clear(keep_enabled: i32) = "it_discord_clear"
+    fn set_activity(
+        enabled: i32,
+        client_id: [u8],
+        details: [u8],
+        state: [u8],
+        large_image: [u8],
+        large_text: [u8],
+        small_image: [u8],
+        small_text: [u8],
+        btn_label: [u8],
+        btn_url: [u8],
+        status_display_type: i32,
+        start_ts: i64,
+        end_ts: i64,
+    ) = "it_discord_set_activity"
+    fn is_connected() -> i32 = "it_discord_is_connected"
+}
+
+pub fn discord_init() needs { DiscordNative } {
+    let _ = DiscordNative.init()
+}
+
+pub fn discord_shutdown() needs { DiscordNative } {
+    DiscordNative.shutdown()
+}
+
+pub fn discord_is_connected() -> bool needs { DiscordNative } {
+    DiscordNative.is_connected() != 0i32
+}
+
+/// Formats customizable Discord Rich Presence templates using `{title}`, `{artist}`, `{album}`, `{source}`.
+pub fn format_discord_template(tpl: str, song: Song) -> str {
+    let album_val = if song.album.is_empty() { song.title.clone() } else { song.album.clone() }
+    let src_val = if song.id.starts_with("local:") { "Local Music" } else { "YouTube Music" }
+    let out = tpl.replace("{title}", song.title)
+        .replace("{artist}", song.artist)
+        .replace("{album}", album_val)
+        .replace("{source}", src_val)
+    out.trim()
+}
+
+/// Pushes current track and user customization settings to Discord Desktop IPC.
+pub fn discord_sync_now(
+    settings: AppSettings,
+    song_opt: Option<Song>,
+    audio_st: AudioState,
+    pos_ms: i64,
+    dur_ms: i64,
+    now_sec: i64,
+) needs { DiscordNative } {
+    if !settings.discord_enabled {
+        DiscordNative.clear(0i32)
+        return
+    }
+    let .Some(song) = song_opt else {
+        DiscordNative.clear(1i32)
+        return
+    }
+    let is_playing = audio_st == .Playing || audio_st == .Buffering
+    let is_paused = audio_st == .Paused
+    if !is_playing && (!is_paused || !settings.discord_show_paused) {
+        DiscordNative.clear(1i32)
+        return
+    }
+
+    let cid = if settings.discord_client_id.trim().is_empty() {
+        DEFAULT_DISCORD_CLIENT_ID
+    } else {
+        settings.discord_client_id.trim()
+    }
+
+    let det_tpl = if settings.discord_details_tpl.trim().is_empty() { "{title}" } else { settings.discord_details_tpl }
+    let st_tpl = if settings.discord_state_tpl.trim().is_empty() { "{artist}" } else { settings.discord_state_tpl }
+    let img_tpl = if settings.discord_large_text_tpl.trim().is_empty() { "{album}" } else { settings.discord_large_text_tpl }
+
+    let details = format_discord_template(det_tpl, song)
+    let state = format_discord_template(st_tpl, song)
+    let large_text = format_discord_template(img_tpl, song)
+
+    let large_img = if settings.discord_show_art && song.thumbnail_url.starts_with("https://") {
+        song.thumbnail_url.clone()
+    } else {
+        ""
+    }
+    let small_img = if is_playing { "playx1024" } else { "pausex1024" }
+    let small_txt = if is_playing { "Playing" } else { "Paused" }
+
+    let btn_label = ""
+    let btn_url = ""
+    if settings.discord_show_button && !song.id.is_empty() && !song.id.starts_with("local:") {
+        btn_label = if settings.discord_button_label.trim().is_empty() {
+            "Listen on YouTube Music"
+        } else {
+            settings.discord_button_label.trim()
+        }
+        btn_url = "https://music.youtube.com/watch?v=${song.id}"
+    }
+
+    let start_ts: i64 = 0
+    let end_ts: i64 = 0
+    if settings.discord_show_timestamps && is_playing && dur_ms > 0 {
+        let elapsed_s = if pos_ms > 0 { pos_ms / 1000 } else { 0 }
+        let dur_s = dur_ms / 1000
+        start_ts = now_sec - elapsed_s
+        end_ts = start_ts + dur_s
+    }
+
+    let sdt: i32 = match settings.discord_display_mode {
+        .AppName => 0i32
+        .ArtistName => 1i32
+        .TrackName => 2i32
+    }
+
+    DiscordNative.set_activity(
+        1i32,
+        std.bytes.of_str(cid).view_of(),
+        std.bytes.of_str(details).view_of(),
+        std.bytes.of_str(state).view_of(),
+        std.bytes.of_str(large_img).view_of(),
+        std.bytes.of_str(large_text).view_of(),
+        std.bytes.of_str(small_img).view_of(),
+        std.bytes.of_str(small_txt).view_of(),
+        std.bytes.of_str(btn_label).view_of(),
+        std.bytes.of_str(btn_url).view_of(),
+        sdt,
+        start_ts,
+        end_ts,
+    )
+}
+
+test "discord presence template formatting" {
+    let song = Song {
+        id: "abc12345678"
+        title: "Whiplash"
+        artist: "Crankdat, SOFI"
+        album: "Whiplash EP"
+    }
+    assert format_discord_template("{title}", song) == "Whiplash"
+    assert format_discord_template("by {artist} • {album}", song) == "by Crankdat, SOFI • Whiplash EP"
+    assert format_discord_template("{source}", song) == "YouTube Music"
+}
