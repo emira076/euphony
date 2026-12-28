@@ -218,7 +218,22 @@ def verify_cookies_live(yt_dict, cookie_header):
 
 
 def main():
-    profile_dir = sys.argv[1] if len(sys.argv) > 1 else os.path.expandvars(r"%LOCALAPPDATA%\InnerTuneBlood\auth_profile")
+    silent = False
+    out_path = None
+    pos_args = []
+    i = 1
+    while i < len(sys.argv):
+        a = sys.argv[i]
+        if a == "--silent":
+            silent = True
+        elif a == "--out" and i + 1 < len(sys.argv):
+            out_path = sys.argv[i + 1]
+            i += 1
+        else:
+            pos_args.append(a)
+        i += 1
+
+    profile_dir = pos_args[0] if pos_args else os.path.expandvars(r"%LOCALAPPDATA%\InnerTuneBlood\auth_profile")
     os.makedirs(profile_dir, exist_ok=True)
     browser = find_browser()
     if not browser:
@@ -226,20 +241,38 @@ def main():
         sys.exit(2)
 
     port = find_free_port()
-    signin_url = "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fmusic.youtube.com%2F"
-    args = [
-        browser,
-        f"--app={signin_url}",
-        f"--user-data-dir={profile_dir}",
-        f"--remote-debugging-port={port}",
-        "--remote-allow-origins=*",
-        "--window-size=520,720",
-        "--no-first-run",
-        "--no-default-browser-check",
-    ]
-    proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if silent:
+        # Invisible background refresh using the persisted Edge/Chrome profile (renews Google DBSC PSIDTS/PSIDRTS!)
+        args = [
+            browser,
+            "--headless=new",
+            f"--user-data-dir={profile_dir}",
+            f"--remote-debugging-port={port}",
+            "--remote-allow-origins=*",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-gpu",
+            "https://music.youtube.com/",
+        ]
+    else:
+        signin_url = "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fmusic.youtube.com%2F"
+        args = [
+            browser,
+            f"--app={signin_url}",
+            f"--user-data-dir={profile_dir}",
+            f"--remote-debugging-port={port}",
+            "--remote-allow-origins=*",
+            "--window-size=520,720",
+            "--no-first-run",
+            "--no-default-browser-check",
+        ]
 
-    deadline = time.time() + 240.0
+    popen_kw = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    if silent and os.name == "nt":
+        popen_kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+    proc = subprocess.Popen(args, **popen_kw)
+
+    deadline = time.time() + (16.0 if silent else 240.0)
     cookie_header = ""
     last_ws_path = None
     try:
@@ -255,21 +288,22 @@ def main():
                     has_sap = ("SAPISID" in yt_dict) or ("__Secure-3PAPISID" in yt_dict)
                     has_sid = ("SID" in yt_dict) or ("__Secure-3PSID" in yt_dict) or ("__Secure-1PSID" in yt_dict)
                     if has_sap and has_sid:
-                        # Give YouTube Music 1.5s to finish setting rotated PSIDTS / SIDCC cookies, then verify live!
-                        time.sleep(1.5)
-                        _, ws_path2, cookies2 = cdp_get_cookies(port)
-                        if ws_path2:
-                            last_ws_path = ws_path2
-                        if cookies2:
-                            yt_dict, candidate = extract_yt_cookie_header(cookies2)
+                        if not silent:
+                            # Give YouTube Music 1.5s to finish setting rotated PSIDTS / SIDCC cookies, then verify live!
+                            time.sleep(1.5)
+                            _, ws_path2, cookies2 = cdp_get_cookies(port)
+                            if ws_path2:
+                                last_ws_path = ws_path2
+                            if cookies2:
+                                yt_dict, candidate = extract_yt_cookie_header(cookies2)
                         if verify_cookies_live(yt_dict, candidate):
                             cookie_header = candidate
                             break
             except Exception:
                 pass
-            time.sleep(0.8)
+            time.sleep(0.45 if silent else 0.8)
     finally:
-        # Close Edge gracefully via CDP so profile cookies flush cleanly to disk!
+        # Close Edge gracefully via CDP so refreshed profile & DBSC cookies flush cleanly to disk!
         if last_ws_path:
             try:
                 cdp_command(port, last_ws_path, "Browser.close")
@@ -287,8 +321,12 @@ def main():
                     pass
 
     if cookie_header:
-        sys.stdout.write(cookie_header)
-        sys.stdout.flush()
+        if out_path:
+            with open(out_path, "w", encoding="utf-8") as f:
+                f.write(cookie_header)
+        else:
+            sys.stdout.write(cookie_header)
+            sys.stdout.flush()
         sys.exit(0)
     sys.exit(1)
 

@@ -781,18 +781,22 @@ pub fn ambient_now_playing_view(mut v: ui.View<Msg>, mut s: AppState, p: Materia
                 v.text("ctx", "Playing from ${s.playing_context}", hdr_txt)
                 v.space()
                 v.col("s_b", ui.Box { w: .Hug, h: .Hug, style: hdr_btn }) { mut v =>
+                    mark_pointer(mut v, mut s)
                     v.on_click(Msg.FocusSearch)
                     icon_search(mut v, "ic", 19.0, p.text_secondary)
                 }
                 v.col("a_b", ui.Box { w: .Hug, h: .Hug, style: hdr_btn }) { mut v =>
+                    mark_pointer(mut v, mut s)
                     v.on_click(Msg.OpenOverlay { overlay: .AccountModal })
                     icon_user(mut v, "ic", 19.0, p.text_secondary)
                 }
                 v.col("c_b", ui.Box { w: .Hug, h: .Hug, style: hdr_btn }) { mut v =>
+                    mark_pointer(mut v, mut s)
                     v.on_click(Msg.CloseOverlay)
                     icon_sidebar_toggle(mut v, "ic", 19.0, p.text_secondary)
                 }
                 v.col("set_b", ui.Box { w: .Hug, h: .Hug, style: hdr_btn }) { mut v =>
+                    mark_pointer(mut v, mut s)
                     v.on_click(Msg.OpenSettingsAt { tab: .Playback })
                     icon_settings(mut v, "ic", 19.0, p.text_secondary)
                 }

@@ -2,8 +2,8 @@ namespace innertune
 
 pub enum WorkerJob {
     SignInGoogle { pub profile_dir: str, pub script_path: str }
-    FetchAccount { pub cookie: str, pub rotate_first: bool }
-    RotateCookies { pub cookie: str }
+    FetchAccount { pub cookie: str, pub rotate_first: bool, pub profile_dir: str, pub script_path: str }
+    RotateCookies { pub cookie: str, pub profile_dir: str, pub script_path: str }
     LoadCloudLibrary { pub cookie: str }
     LoadHome { pub cookie: str, pub mood_params: str }
     LoadExplore { pub cookie: str }
@@ -113,7 +113,7 @@ pub fn worker_loop(
     jobs: std.sync.Channel<WorkerJob>,
     jobs_self: std.sync.Sink<WorkerJob>,
     events: std.sync.Sink<WorkerEvent>,
-) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, AudioNative } {
+) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, AudioNative, WindowNative } {
     loop {
         let job = jobs.recv() catch { _ => break }
         match move job {
@@ -137,35 +137,58 @@ pub fn worker_loop(
                     })
                 }
             }
-            .FetchAccount { cookie, rotate_first } => {
+            .FetchAccount { cookie, rotate_first, profile_dir, script_path } => {
                 let eff_cookie = cookie.clone()
                 if rotate_first {
                     let (rot_ck, _) = rotate_ytm_cookies(eff_cookie)
                     eff_cookie = rot_ck
                 }
                 let res = fetch_account_info_checked(eff_cookie.clone())
-                // If Google rejected old timestamp cookies and we hadn't rotated yet, rotate once and retry!
+                // If Google rejected short-lived DBSC PSIDTS/PSIDRTS cookies:
+                // 1) Try HTTP RotateCookies (if not tried yet)
+                // 2) Automatically run silent headless Edge refresh (~1.5s, zero UI!) against persisted `auth_profile`!
                 let final_res: AccountFetchResult = match move res {
                     .SignedOut => {
-                        if !rotate_first {
+                        let step1: AccountFetchResult = if !rotate_first {
                             let (rot_ck, did_rot) = rotate_ytm_cookies(eff_cookie)
-                            if did_rot {
-                                fetch_account_info_checked(rot_ck)
-                            } else {
-                                AccountFetchResult.SignedOut
-                            }
+                            if did_rot { fetch_account_info_checked(rot_ck) } else { AccountFetchResult.SignedOut }
                         } else {
                             AccountFetchResult.SignedOut
+                        }
+                        match move step1 {
+                            .SignedOut => {
+                                let fresh_ck = refresh_google_cookies_silent(profile_dir, script_path)
+                                if !fresh_ck.is_empty() {
+                                    fetch_account_info_checked(fresh_ck)
+                                } else {
+                                    AccountFetchResult.SignedOut
+                                }
+                            }
+                            other => move other
                         }
                     }
                     other => move other
                 }
                 let _ = events.try_send(WorkerEvent.AccountChecked { result: move final_res })
             }
-            .RotateCookies { cookie } => {
-                let (rot_ck, did_rot) = rotate_ytm_cookies(cookie)
-                if did_rot {
-                    let _ = events.try_send(WorkerEvent.CookiesRotated { cookie: rot_ck })
+            .RotateCookies { cookie, profile_dir, script_path } => {
+                // First run fast HTTP SIDCC rotation, then verify session; if PSIDTS expired, silently refresh via auth_profile!
+                let (rot_ck, did_rot) = rotate_ytm_cookies(cookie.clone())
+                let check_res = fetch_account_info_checked(rot_ck.clone())
+                match move check_res {
+                    .SignedIn { cookie: live_ck, .. } => {
+                        let out_ck = if !live_ck.is_empty() { live_ck } else { rot_ck }
+                        if did_rot || out_ck != cookie {
+                            let _ = events.try_send(WorkerEvent.CookiesRotated { cookie: out_ck })
+                        }
+                    }
+                    .SignedOut => {
+                        let fresh_ck = refresh_google_cookies_silent(profile_dir, script_path)
+                        if !fresh_ck.is_empty() {
+                            let _ = events.try_send(WorkerEvent.CookiesRotated { cookie: fresh_ck })
+                        }
+                    }
+                    .NetworkError => {}
                 }
             }
             .LoadCloudLibrary { cookie } => {

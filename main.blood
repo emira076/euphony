@@ -867,12 +867,16 @@ priv fn handle_msg(
             if s.tick_count == 35 || (s.audio_state != .Playing && s.tick_count % 1200 == 0) {
                 win_trim_memory()
             }
-            // Proactive Google session cookie rotation every 12 minutes (720s) — exact Maple/Chrome tab keep-alive!
+            // Proactive Google session keep-alive every 10 minutes (600s, matching Google's own identity.hfcr cadence!)
             if s.tick_count % 60 == 0 && !s.settings.cookie.is_empty() && s.account.signed_in {
                 let now_s = now_unix_sec()
-                if s.last_cookie_rotate_sec == 0 || (now_s - s.last_cookie_rotate_sec) >= 720i64 {
+                if s.last_cookie_rotate_sec == 0 || (now_s - s.last_cookie_rotate_sec) >= 600i64 {
                     s.last_cookie_rotate_sec = now_s
-                    let _ = jobs.try_send(WorkerJob.RotateCookies { cookie: s.settings.cookie.clone() })
+                    let _ = jobs.try_send(WorkerJob.RotateCookies {
+                        cookie: s.settings.cookie.clone()
+                        profile_dir: s.auth_profile_dir.clone()
+                        script_path: s.signin_script_path.clone()
+                    })
                 }
             }
             if s.tick_count % 20 == 0 {
@@ -1926,7 +1930,12 @@ priv fn handle_msg(
             let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
             if !s.settings.cookie.is_empty() {
                 s.cloud_loading = true
-                let _ = jobs.try_send(WorkerJob.FetchAccount { cookie: s.settings.cookie.clone(), rotate_first: false })
+                let _ = jobs.try_send(WorkerJob.FetchAccount {
+                    cookie: s.settings.cookie.clone()
+                    rotate_first: false
+                    profile_dir: s.auth_profile_dir.clone()
+                    script_path: s.signin_script_path.clone()
+                })
                 let _ = jobs.try_send(WorkerJob.LoadCloudLibrary { cookie: s.settings.cookie.clone() })
                 let _ = jobs.try_send(WorkerJob.LoadHome { cookie: s.settings.cookie.clone(), mood_params: "" })
                 s.overlay = .None
@@ -2034,7 +2043,7 @@ priv fn drain_worker_events(
                                 }
                                 s.account = move account
                                 // Now that cookies are freshly rotated & verified, refresh personalized library & home!
-                                if !s.settings.cookie.is_empty() && (cookie_changed || s.cloud.playlists.is_empty()) {
+                                if !s.settings.cookie.is_empty() && (cookie_changed || s.cloud.playlists.is_empty() || s.cloud.liked_songs.is_empty()) {
                                     let _ = jobs.try_send(WorkerJob.LoadCloudLibrary { cookie: s.settings.cookie.clone() })
                                     let _ = jobs.try_send(WorkerJob.LoadHome { cookie: s.settings.cookie.clone(), mood_params: mood_to_params(s.active_mood) })
                                 }
@@ -2054,7 +2063,9 @@ priv fn drain_worker_events(
                     }
                     .CloudLibraryLoaded { data } => {
                         s.cloud_loading = false
-                        let _ = try { db_save_cache("cloud_playlists", serialize_playlists_cache(data.playlists.view_of()))?; () } catch { _ => () }
+                        if !data.playlists.is_empty() {
+                            let _ = try { db_save_cache("cloud_playlists", serialize_playlists_cache(data.playlists.view_of()))?; () } catch { _ => () }
+                        }
                         // Immediately load the 8 pinned/Home playlists into GPU, AND silently warm Library covers to `.t256` on disk!
                         let vis_pl = std.num.min<u64>(data.playlists.len(), 8)
                         for i in 0..vis_pl {
@@ -2075,7 +2086,14 @@ priv fn drain_worker_events(
                             let u = data.artists[i].thumbnail_url.clone()
                             if !u.is_empty() { let _ = art_tx.try_send(ArtJob.WarmDisk { url: u }) }
                         }
-                        s.cloud = move data
+                        if data.playlists.is_empty() && !s.cloud.playlists.is_empty() {
+                            let preserved_pl = s.cloud.playlists.clone()
+                            let merged = move data
+                            merged.playlists = move preserved_pl
+                            s.cloud = move merged
+                        } else {
+                            s.cloud = move data
+                        }
                         if s.screen == .Library {
                             prefetch_library_tab_art(mut s, art_tx)
                         }
@@ -2724,7 +2742,9 @@ pub fn main() -> u8 {
         let _ = try { std.sys.Fs.make_dir_all(art_cache_dir)?; () } catch { _ => () }
         let _ = try { std.sys.Fs.make_dir_all(auth_profile_dir)?; () } catch { _ => () }
 
-        // Resolve google_signin.py relative to working directory or executable folder
+        // Resolve google_signin.py relative to working directory, executable folder, or %LOCALAPPDATA%\InnerTuneBlood\scripts
+        let cached_scripts_dir = std.path.join(data_dir, "scripts")
+        let cached_script = std.path.join(cached_scripts_dir, "google_signin.py")
         let script_path = "scripts\\google_signin.py"
         if !(std.sys.Fs.exists(script_path) catch { _ => false }) {
             let args0 = std.os.args()
@@ -2733,8 +2753,23 @@ pub fn main() -> u8 {
                 let next_to_exe = std.path.join(std.path.join(exe_dir, "scripts"), "google_signin.py")
                 if (std.sys.Fs.exists(next_to_exe) catch { _ => false }) {
                     script_path = next_to_exe
+                } else if (std.sys.Fs.exists(cached_script) catch { _ => false }) {
+                    script_path = cached_script.clone()
                 }
             }
+        }
+        // Persist a local copy into %LOCALAPPDATA%\InnerTuneBlood\scripts so standalone euphony.exe works from any folder!
+        if script_path != cached_script && (std.sys.Fs.exists(script_path) catch { _ => false }) {
+            let _ = try {
+                std.sys.Fs.make_dir_all(cached_scripts_dir)?
+                let src_txt = std.sys.Fs.read_text(script_path)?
+                if !src_txt.is_empty() {
+                    let wb: Vec<u8> = []
+                    wb.push_bytes(std.bytes.of_str(src_txt).view_of())
+                    std.sys.Fs.write(cached_script, wb)?
+                }
+                ()
+            } catch { _ => () }
         }
 
         let open_db = try {
@@ -2827,13 +2862,21 @@ priv fn run_app_with_db(
         // Restore last playback session (song, exact timestamp paused, full queue, open playlist/screen!)
         restore_playback_session(mut state, jobs_tx, play_tx, art_tx)
 
-        // Refresh live data silently in the background: rotate Google cookies first if > 10 min old!
+        // Refresh live data silently in the background: if cookies are > 10 min old, let FetchAccount refresh DBSC
+        // cookies FIRST (silently via auth_profile) before AccountChecked triggers LoadCloudLibrary & LoadHome!
         if !state.settings.cookie.is_empty() {
             let now_s = now_unix_sec()
             let need_rot = state.last_cookie_rotate_sec == 0 || (now_s - state.last_cookie_rotate_sec) >= 600i64
-            let _ = jobs_tx.try_send(WorkerJob.FetchAccount { cookie: state.settings.cookie.clone(), rotate_first: need_rot })
-            let _ = jobs_tx.try_send(WorkerJob.LoadCloudLibrary { cookie: state.settings.cookie.clone() })
-            let _ = jobs_tx.try_send(WorkerJob.LoadHome { cookie: state.settings.cookie.clone(), mood_params: "" })
+            let _ = jobs_tx.try_send(WorkerJob.FetchAccount {
+                cookie: state.settings.cookie.clone()
+                rotate_first: need_rot
+                profile_dir: state.auth_profile_dir.clone()
+                script_path: state.signin_script_path.clone()
+            })
+            if !need_rot {
+                let _ = jobs_tx.try_send(WorkerJob.LoadCloudLibrary { cookie: state.settings.cookie.clone() })
+                let _ = jobs_tx.try_send(WorkerJob.LoadHome { cookie: state.settings.cookie.clone(), mood_params: "" })
+            }
         } else {
             let _ = jobs_tx.try_send(WorkerJob.LoadHome { cookie: "", mood_params: "" })
         }

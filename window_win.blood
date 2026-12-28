@@ -17,6 +17,7 @@ shareable extern service WindowNative {
     fn set_pointer_cursor(hand: i32) = "it_win_set_pointer_cursor"
     fn copy_text(text: [u8]) -> i32 = "it_win_copy_text"
     fn trim_memory() = "it_win_trim_memory"
+    fn run_hidden(cmd: [u8], timeout_ms: i32) -> i32 = "it_win_run_hidden"
 }
 
 pub fn win_apply_frameless() -> bool needs { WindowNative } {
@@ -75,4 +76,8 @@ pub fn win_copy_text(text: str) -> bool needs { WindowNative } {
 
 pub fn win_trim_memory() needs { WindowNative } {
     WindowNative.trim_memory()
+}
+
+pub fn win_run_hidden(cmd: str, timeout_ms: i32) -> bool needs { WindowNative } {
+    WindowNative.run_hidden(std.bytes.of_str(cmd).view_of(), timeout_ms) == 0i32
 }

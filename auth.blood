@@ -169,15 +169,37 @@ pub fn merge_set_cookies(cookie_header: str, set_cookies: [str]) -> str {
     out
 }
 
-/// Launches the Maple-style Google Sign-In browser popup and returns the captured Cookie header.
-pub fn launch_google_signin(profile_dir: str, script_path: str) -> str needs { std.sys.Process } {
-    let cmd = std.sys.command("python")
-    cmd.args = [script_path.clone(), profile_dir.clone()]
-    cmd.timeout_ns = 250_000_000_000u64
-    let res = try {
-        let out = std.sys.Process.run(cmd)?
-        out.stdout.trim()
-    } catch { _ => "" }
+/// Launches the Maple-style Google Sign-In browser popup cleanly (zero CMD flash!) and returns the captured Cookie header.
+pub fn launch_google_signin(profile_dir: str, script_path: str) -> str needs { std.sys.Fs, WindowNative } {
+    if script_path.is_empty() { return "" }
+    let tmp_out = std.path.join(profile_dir, "_signin_out.tmp")
+    let _ = try { std.sys.Fs.remove(tmp_out)?; () } catch { _ => () }
+    let cmd = "python \"${script_path}\" --out \"${tmp_out}\" \"${profile_dir}\""
+    let ok = win_run_hidden(cmd, 250_000i32)
+    let res = if ok {
+        (std.sys.Fs.read_text(tmp_out) catch { _ => "" }).trim()
+    } else {
+        ""
+    }
+    let _ = try { std.sys.Fs.remove(tmp_out)?; () } catch { _ => () }
+    res
+}
+
+/// Silently refreshes Google DBSC / short-lived `__Secure-1PSIDTS` / `__Secure-3PSIDTS` session cookies
+/// via invisible headless Edge on the persisted `auth_profile` (~1.5s, zero UI window, zero CMD flash!).
+pub fn refresh_google_cookies_silent(profile_dir: str, script_path: str) -> str needs { std.sys.Fs, WindowNative } {
+    if script_path.is_empty() || profile_dir.is_empty() { return "" }
+    if !(std.sys.Fs.exists(profile_dir) catch { _ => false }) { return "" }
+    let tmp_out = std.path.join(profile_dir, "_refresh_out.tmp")
+    let _ = try { std.sys.Fs.remove(tmp_out)?; () } catch { _ => () }
+    let cmd = "python \"${script_path}\" --silent --out \"${tmp_out}\" \"${profile_dir}\""
+    let ok = win_run_hidden(cmd, 22_000i32)
+    let res = if ok {
+        (std.sys.Fs.read_text(tmp_out) catch { _ => "" }).trim()
+    } else {
+        ""
+    }
+    let _ = try { std.sys.Fs.remove(tmp_out)?; () } catch { _ => () }
     res
 }
 

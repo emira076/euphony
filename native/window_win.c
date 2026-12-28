@@ -125,21 +125,21 @@ static LRESULT CALLBACK frameless_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, L
                 float lx = (float)x / scale;
                 float lw = (float)w / scale;
                 if (InterlockedCompareExchange(&g_is_ambient, 0, 0) != 0) {
-                    // Ambient Now Playing header: right ~240pt has search/account/close + min/max/close
-                    if (lx < lw - 245.0f) {
+                    // Ambient Now Playing header: right ~335pt has search/account/collapse/settings + min/max/close
+                    if (lx < lw - 335.0f) {
                         return HTCAPTION;
                     }
                 } else {
                     // Main top bar:
                     //   Left 0..92pt: Back/Forward buttons
                     //   Center search bar: width clamp(lw * 0.36, 260, 460)
-                    //   Right ~340pt: Account + Queue + Settings + Min/Max/Close
+                    //   Right ~370pt: Account + Queue + Settings + Min/Max/Close
                     float sw = lw * 0.36f;
                     if (sw < 260.0f) sw = 260.0f;
                     if (sw > 460.0f) sw = 460.0f;
                     float search_l = (lw - sw) * 0.5f - 10.0f;
                     float search_r = (lw + sw) * 0.5f + 10.0f;
-                    float right_controls_l = lw - 350.0f;
+                    float right_controls_l = lw - 370.0f;
                     bool in_left_gap  = (lx > 92.0f && lx < search_l);
                     bool in_right_gap = (lx > search_r && lx < right_controls_l);
                     if (in_left_gap || in_right_gap) {
@@ -541,4 +541,38 @@ int32_t it_win_copy_text(const char *ptr, size_t len) {
 void it_win_trim_memory(void) {
     // Safely trims cold startup/shader/decoder pages out of physical RAM (equivalent to EmptyWorkingSet)
     SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1, 0);
+}
+
+int32_t it_win_run_hidden(const char *cmd_ptr, size_t cmd_len, int32_t timeout_ms) {
+    if (!cmd_ptr || cmd_len == 0) return -1;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, cmd_ptr, (int)cmd_len, NULL, 0);
+    if (wlen <= 0 || wlen > 4090) return -2;
+    wchar_t wcmd[4096];
+    MultiByteToWideChar(CP_UTF8, 0, cmd_ptr, (int)cmd_len, wcmd, 4095);
+    wcmd[wlen] = 0;
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+
+    if (!CreateProcessW(NULL, wcmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        return -3;
+    }
+    DWORD wait_ms = timeout_ms > 0 ? (DWORD)timeout_ms : 20000;
+    DWORD wr = WaitForSingleObject(pi.hProcess, wait_ms);
+    DWORD exit_code = 1;
+    if (wr == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+    } else {
+        TerminateProcess(pi.hProcess, 1);
+        exit_code = 124;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return (int32_t)exit_code;
 }
