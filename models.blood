@@ -110,6 +110,16 @@ pub enum DiscordDisplayMode {
 }
 
 @derive(Copy, Eq, Show)
+pub enum LyricsProvider {
+    Auto
+    AppleTtml
+    BetterLyrics
+    LrcLib
+    Unison
+    YouTubeMusic
+}
+
+@derive(Copy, Eq, Show)
 pub enum SongsFilter {
     All
     Liked
@@ -143,6 +153,7 @@ pub struct Song {
     pub duration_sec: u64 = 0
     pub thumbnail_url: str = ""
     pub liked: bool = false
+    pub disliked: bool = false
     pub in_library: bool = false
     pub downloaded: bool = false
     pub local_path: str = ""
@@ -262,6 +273,7 @@ pub struct LyricsDoc {
     pub song_id: str = ""
     pub synced: bool = false
     pub has_word_sync: bool = false
+    pub is_instrumental: bool = false
     pub source: str = ""
     pub lines: Vec<LyricLine> = []
 }
@@ -302,11 +314,12 @@ pub struct AppSettings {
     pub compact_mode: bool = false
 
     // Playback & Quality
+    pub true_shuffle: bool = true
     pub gapless_playback: bool = true
     pub auto_radio: bool = true
     pub audio_quality: AudioQuality = .High
     pub skip_silence: bool = false
-    pub normalize_audio: bool = true
+    pub normalize_audio: bool = false
     pub tempo: f32 = 1.0
     pub pitch: f32 = 0.0
     pub volume: f32 = 0.85
@@ -319,13 +332,14 @@ pub struct AppSettings {
 
     // Lyrics
     pub lyrics_enabled: bool = true
+    pub lyrics_provider: LyricsProvider = .Auto
     pub lyrics_syllable_fade: bool = true
     pub auto_translate_lyrics: bool = false
 
-    // Discord Rich Presence (customizable!)
+    // Discord Rich Presence (customizable! Defaults to "Listening to YouTube Music" via AppName)
     pub discord_enabled: bool = true
     pub discord_client_id: str = "834475359071633499"
-    pub discord_display_mode: DiscordDisplayMode = .TrackName
+    pub discord_display_mode: DiscordDisplayMode = .AppName
     pub discord_details_tpl: str = "{title}"
     pub discord_state_tpl: str = "{artist}"
     pub discord_large_text_tpl: str = "{album}"
@@ -378,6 +392,35 @@ pub fn parse_duration_text(s: str) -> u64 {
     }
 }
 
+pub struct PlaybackSession {
+    pub screen: Screen = .Home
+    pub library_tab: LibraryTab = .Playlists
+    pub active_mood: str = "All"
+    pub full_player_open: bool = false
+    pub now_playing_tab: NowPlayingTab = .Lyrics
+    pub playlist_id: str = ""
+    pub playlist_is_local: bool = false
+    pub album_id: str = ""
+    pub artist_id: str = ""
+    pub playing_context: str = "Quick picks"
+    pub queue_index: u64 = 0
+    pub position_ms: i64 = 0
+    pub duration_ms: i64 = 0
+    pub repeat_mode: RepeatMode = .Off
+    pub shuffle_on: bool = false
+    pub current_song: Option<Song> = .None
+    pub queue: Vec<Song> = []
+}
+
+/// Returns true only when `song` belongs to an actual album (not a standalone single or local file without album).
+pub fn song_has_real_album(song: Song) -> bool {
+    if song.album_id.starts_with("MPREb_") { return true }
+    let a = song.album.trim()
+    if a.is_empty() || a == "Single" || a == "On this computer" || a == "YouTube Music" { return false }
+    // If no explicit album_id, avoid showing "Go to album" when album is identical to the track's own title (typical Single)
+    a != song.title.trim()
+}
+
 pub fn default_seed() -> RgbSeed {
     // Maple signature warm amber-gold accent (#d49b4b)
     RgbSeed { r: 212u8, g: 155u8, b: 75u8 }
@@ -389,4 +432,10 @@ test "duration formatting and parsing" {
     assert format_duration(195) == "3:15"
     assert parse_duration_text("3:34") == 214
     assert parse_duration_text("1:02:05") == 3725
+    assert song_has_real_album(Song { id: "1", title: "LOVE ME", artist: "Logic", album: "Ultra 85", album_id: "MPREb_123" })
+    assert song_has_real_album(Song { id: "2", title: "LOVE ME", artist: "Logic", album: "Ultra 85" })
+    assert !song_has_real_album(Song { id: "3", title: "Whiplash", artist: "Crankdat", album: "Whiplash" })
+    assert !song_has_real_album(Song { id: "4", title: "Local", artist: "Art", album: "On this computer" })
+    let s_def = AppSettings {}
+    assert s_def.true_shuffle
 }

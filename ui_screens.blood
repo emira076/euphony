@@ -56,7 +56,7 @@ priv fn flush_shelf_metrics(page_w: f32, gap: f32, max_cards_cap: u64) -> (u64, 
 
 /// Home Screen (EXACT match to Maple Screenshot 1!):
 /// Zoomed-in symmetric centered layout -> Mood chips -> Greeting -> 2x3 Hero cards -> Balanced 4-col Quick picks -> Flush-aligned shelves!
-pub fn draw_home_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
+pub fn draw_home_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPalette) {
     let greet_st = v.style(ui.Style { font: ui.Font.sized(27.0, ui.FACE_BOLD), color: .Some(p.text) })
     let muted_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.text_muted) })
     let play_all_st = v.style(ui.Style {
@@ -105,9 +105,9 @@ pub fn draw_home_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
                 v.text("greeting", greet_name, greet_st)
 
                 // 3. 2x3 Quick Access Hero Cards (flush full page_w)
-                draw_home_hero_grid(mut v, s, p)
+                draw_home_hero_grid(mut v, mut s, p)
 
-                // 4. Quick picks (Balanced 4-column horizontal grid — NEVER leaves a blank right column!)
+                // 4. Quick picks (Bounded 1-4 pages + smooth spring-driven directional slide transition!)
                 let qp_tracks: Vec<Song> = []
                 if !s.home_sections.is_empty() {
                     for it in s.home_sections[0].items {
@@ -118,33 +118,85 @@ pub fn draw_home_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
                     for ls in s.library_songs { qp_tracks.push(ls.clone()) }
                 }
                 if !qp_tracks.is_empty() {
+                    let max_cols: u64 = if page_w >= 860.0 { 4 } else if page_w >= 620.0 { 3 } else { 2 }
+                    let cols: u64 = std.num.min<u64>(max_cols, qp_tracks.len())
+                    let rows: u64 = std.num.clamp<u64>((qp_tracks.len() + cols - 1) / cols, 1, 3)
+                    let per_page: u64 = cols * rows
+                    let page_stride: u64 = std.num.max<u64>(rows, 3)
+                    let extra: u64 = if qp_tracks.len() > per_page { qp_tracks.len() - per_page } else { 0 }
+                    let total_pages: u64 = std.num.clamp<u64>(1 + (extra + page_stride - 1) / page_stride, 1, 4)
+                    let cur_page: u64 = std.num.min<u64>(s.quick_picks_page, total_pages - 1)
+                    let can_prev = cur_page > 0
+                    let can_next = cur_page + 1 < total_pages
+                    let use_motion = !s.settings.reduce_motion
+
+                    // Persistent spring drives smooth interruptible horizontal slide + opacity settle when paging!
+                    let anim_p = v.spring("qp_page_x", cur_page.to_f32(), motion.SNAP)
+                    let delta = if use_motion { anim_p - cur_page.to_f32() } else { 0.0 }
+                    let slide_l = std.num.clamp<f32>(-delta * 26.0, 0.0, 26.0)
+                    let slide_r = std.num.clamp<f32>(delta * 26.0, 0.0, 26.0)
+                    let grid_alpha = std.num.clamp<f32>(1.0 - std.f32.abs(delta) * 0.42, 0.55, 1.0)
+                    let qp_anim_st = v.style(ui.Style {
+                        opacity: grid_alpha
+                        pad: ui.Insets { left: slide_l, top: 0.0, right: slide_r, bottom: 0.0, specified: true }
+                    })
+
                     v.col("qp_sec", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
                         v.row("qp_hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                             section_title(mut v, "t", "Quick picks", p)
-                            v.space()
-                            v.button_styled("pa", "Play all", play_all_st, Msg.ShuffleQuickPicks)
-                            v.col("prev", ui.Box { w: .Hug, h: .Hug, style: arrow_st }) { mut v =>
-                                v.on_click(Msg.QuickPicksPage { delta: -1 })
-                                icon_chevron_left(mut v, "ic", 15.0, p.text_secondary)
+                            if total_pages > 1 {
+                                v.row("qp_dots", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                                    for di in 0..total_pages {
+                                        let is_d = di == cur_page
+                                        let dw = if use_motion {
+                                            std.num.clamp<f32>(v.spring("qpd_${di}", if is_d { 16.0 } else { 6.0 }, motion.SNAP), 5.0, 18.0)
+                                        } else if is_d { 16.0 } else { 6.0 }
+                                        let d_st = v.style(ui.Style {
+                                            bg: .Some(if is_d { p.text } else { p.border })
+                                            radius: 3.0
+                                            corners: .Capsule
+                                        })
+                                        v.rect("d_${di}", ui.Box { w: .Fixed { pt: dw }, h: .Fixed { pt: 5.0 }, style: d_st })
+                                    }
+                                }
                             }
-                            v.col("next", ui.Box { w: .Hug, h: .Hug, style: arrow_st }) { mut v =>
-                                v.on_click(Msg.QuickPicksPage { delta: 1 })
-                                icon_chevron_right(mut v, "ic", 15.0, p.text_secondary)
+                            v.space()
+                            v.row("pa_w", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                                mark_pointer(mut v, mut s)
+                                v.button_styled("pa", "Play all", play_all_st, Msg.ShuffleQuickPicks)
+                            }
+                            let arrow_dis = v.style(ui.Style {
+                                bg: .Some(p.surface)
+                                border_w: 1.0
+                                border: .Some(p.border.with_alpha(0.45))
+                                radius: 12.0
+                                corners: .Circle
+                                pad: ui.Insets.all(5.0)
+                                opacity: 0.35
+                            })
+                            v.col("prev", ui.Box { w: .Hug, h: .Hug, style: if can_prev { arrow_st } else { arrow_dis } }) { mut v =>
+                                if can_prev {
+                                    mark_pointer(mut v, mut s)
+                                    v.on_click(Msg.QuickPicksPage { delta: -1 })
+                                }
+                                icon_chevron_left(mut v, "ic", 15.0, if can_prev { p.text } else { p.text_muted })
+                            }
+                            v.col("next", ui.Box { w: .Hug, h: .Hug, style: if can_next { arrow_st } else { arrow_dis } }) { mut v =>
+                                if can_next {
+                                    mark_pointer(mut v, mut s)
+                                    v.on_click(Msg.QuickPicksPage { delta: 1 })
+                                }
+                                icon_chevron_right(mut v, "ic", 15.0, if can_next { p.text } else { p.text_muted })
                             }
                         }
-                        let max_cols: u64 = if page_w >= 860.0 { 4 } else if page_w >= 620.0 { 3 } else { 2 }
-                        let cols: u64 = std.num.min<u64>(max_cols, qp_tracks.len())
-                        let rows: u64 = std.num.clamp<u64>((qp_tracks.len() + cols - 1) / cols, 1, 4)
-                        let page_off = (s.quick_picks_page * 4) % std.num.max<u64>(qp_tracks.len(), 1)
-                        v.row("qp_grid", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                        let page_off = cur_page * page_stride
+                        v.row("qp_grid", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: qp_anim_st }) { mut v =>
                             for c_ix in 0..cols {
                                 v.col("qpc_${c_ix}", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
                                     for r_ix in 0..rows {
-                                        // Row-major distribution guarantees every column fills evenly!
-                                        let rel = r_ix * cols + c_ix
-                                        if rel < qp_tracks.len() {
-                                            let idx = (page_off + rel) % qp_tracks.len()
-                                            quick_pick_cell(mut v, "q_${c_ix}_${r_ix}", s, p, qp_tracks[idx])
+                                        let idx = page_off + r_ix * cols + c_ix
+                                        if idx < qp_tracks.len() {
+                                            quick_pick_cell(mut v, "q_${c_ix}_${r_ix}", mut s, p, qp_tracks[idx])
                                         }
                                     }
                                 }
@@ -176,25 +228,26 @@ pub fn draw_home_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
                             for i in 0..shown {
                                 let pl = lib_cards[i]
                                 let sub = if pl.author.is_empty() { pl.song_count.clone() } else { "${pl.author} · ${pl.song_count}" }
-                                maple_square_card(mut v, "lc_${i}", s, p, pl.title, sub, pl.thumbnail_url, shelf_side, false, Msg.OpenPlaylist { id: pl.id.clone(), is_local: pl.is_local })
+                                maple_square_card(mut v, "lc_${i}", mut s, p, pl.title, sub, pl.thumbnail_url, shelf_side, false, .Some(ContextTarget.Playlist { playlist: pl.clone() }), Msg.OpenPlaylist { id: pl.id.clone(), is_local: pl.is_local })
                             }
                         }
                     }
                 }
 
                 // 6. Additional YouTube Music Home shelves (Forgotten favorites, Heard in Shorts, etc. — flush aligned!)
-                for si in 1..s.home_sections.len() {
-                    let sec = s.home_sections[si]
+                let n_hs = s.home_sections.len()
+                for si in 1..n_hs {
+                    let sec = s.home_sections[si].clone()
                     v.col("hs_${si}", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
                         section_title(mut v, "t", sec.title, p)
                         let shown = std.num.min<u64>(sec.items.len(), shelf_n)
                         v.row("hc", ui.Box { w: .Fill, h: .Hug, gap: shelf_gap }) { mut v =>
                             for ii in 0..shown {
                                 match sec.items[ii] {
-                                    .Track { song } => maple_square_card(mut v, "i_${ii}", s, p, song.title, song.artist, song.thumbnail_url, shelf_side, false, Msg.PlaySong { song: song.clone() })
-                                    .Album { album } => maple_square_card(mut v, "i_${ii}", s, p, album.title, album.artist, album.thumbnail_url, shelf_side, false, Msg.OpenAlbum { browse_id: album.browse_id.clone() })
-                                    .Artist { artist } => maple_square_card(mut v, "i_${ii}", s, p, artist.name, artist.subscribers, artist.thumbnail_url, shelf_side, true, Msg.OpenArtist { browse_id: artist.browse_id.clone() })
-                                    .Playlist { playlist } => maple_square_card(mut v, "i_${ii}", s, p, playlist.title, playlist.song_count, playlist.thumbnail_url, shelf_side, false, Msg.OpenPlaylist { id: playlist.id.clone(), is_local: false })
+                                    .Track { song } => maple_song_card(mut v, "i_${ii}", mut s, p, song.clone(), shelf_side)
+                                    .Album { album } => maple_square_card(mut v, "i_${ii}", mut s, p, album.title, album.artist, album.thumbnail_url, shelf_side, false, .Some(ContextTarget.Album { album: album.clone() }), Msg.OpenAlbum { browse_id: album.browse_id.clone() })
+                                    .Artist { artist } => maple_square_card(mut v, "i_${ii}", mut s, p, artist.name, artist.subscribers, artist.thumbnail_url, shelf_side, true, .Some(ContextTarget.Artist { artist: artist.clone() }), Msg.OpenArtist { browse_id: artist.browse_id.clone() })
+                                    .Playlist { playlist } => maple_square_card(mut v, "i_${ii}", mut s, p, playlist.title, playlist.song_count, playlist.thumbnail_url, shelf_side, false, .Some(ContextTarget.Playlist { playlist: playlist.clone() }), Msg.OpenPlaylist { id: playlist.id.clone(), is_local: false })
                                 }
                             }
                         }
@@ -206,60 +259,89 @@ pub fn draw_home_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
     }
 }
 
-priv fn draw_home_hero_grid(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
-    // Build up to 6 quick-access hero cards (Favorites + recent playlists / tracks / albums)
+priv fn draw_home_hero_grid(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPalette) {
+    // Build up to 6 deduplicated quick-access hero cards (Favorites + recent playlists / unique tracks / albums)
+    let seen_keys: Set<str> = Set.new()
     let titles: Vec<str> = []
     let subs: Vec<str> = []
     let thumbs: Vec<str> = []
     let msgs: Vec<Msg> = []
+    let hero_ctxs: Vec<Option<ContextTarget>> = []
 
-    // Card 0: Favorites / Liked Songs
-    titles.push("Favorites")
-    subs.push("Playlist")
+    // Card 0: Liked Music (opens your real YouTube Music Liked Music playlist `LM` when signed in!)
+    let lm_count = if !s.cloud.liked_songs.is_empty() { "${s.cloud.liked_songs.len()} songs" } else { "Auto playlist" }
+    titles.push("Liked Music")
+    subs.push("Playlist · ${lm_count}")
     thumbs.push("")
-    msgs.push(Msg.SetLibraryTab { tab: .Songs })
+    if s.account.signed_in {
+        let lm_pl = PlaylistSummary { id: "LM", title: "Liked Music", author: "YouTube Music", song_count: lm_count.clone(), is_local: false }
+        msgs.push(Msg.OpenPlaylist { id: "LM", is_local: false })
+        hero_ctxs.push(.Some(ContextTarget.Playlist { playlist: move lm_pl }))
+    } else {
+        msgs.push(Msg.SetLibraryTab { tab: .Songs })
+        hero_ctxs.push(.None)
+    }
 
     for pl in s.cloud.playlists {
         if titles.len() >= 6 { break }
+        if pl.id == "LM" || pl.id == "VLLM" { continue }
+        if seen_keys.contains("pl:${pl.id}") { continue }
+        let _ = seen_keys.insert("pl:${pl.id}")
         titles.push(pl.title.clone())
         subs.push("Playlist · ${pl.song_count}")
         thumbs.push(pl.thumbnail_url.clone())
         msgs.push(Msg.OpenPlaylist { id: pl.id.clone(), is_local: false })
+        hero_ctxs.push(.Some(ContextTarget.Playlist { playlist: pl.clone() }))
     }
     for h in s.history {
         if titles.len() >= 6 { break }
+        if seen_keys.contains("s:${h.song.id}") { continue }
+        let _ = seen_keys.insert("s:${h.song.id}")
         titles.push(h.song.title.clone())
         subs.push("Song · ${h.song.artist}")
         thumbs.push(h.song.thumbnail_url.clone())
         msgs.push(Msg.PlaySong { song: h.song.clone() })
+        hero_ctxs.push(.Some(ContextTarget.Track { song: h.song.clone() }))
     }
     if !s.home_sections.is_empty() {
         for it in s.home_sections[0].items {
             if titles.len() >= 6 { break }
             match it {
                 .Track { song } => {
+                    if seen_keys.contains("s:${song.id}") { continue }
+                    let _ = seen_keys.insert("s:${song.id}")
                     titles.push(song.title.clone())
                     subs.push("Song · ${song.artist}")
                     thumbs.push(song.thumbnail_url.clone())
                     msgs.push(Msg.PlaySong { song: song.clone() })
+                    hero_ctxs.push(.Some(ContextTarget.Track { song: song.clone() }))
                 }
                 .Album { album } => {
+                    if seen_keys.contains("a:${album.browse_id}") { continue }
+                    let _ = seen_keys.insert("a:${album.browse_id}")
                     titles.push(album.title.clone())
                     subs.push("Album · ${album.artist}")
                     thumbs.push(album.thumbnail_url.clone())
                     msgs.push(Msg.OpenAlbum { browse_id: album.browse_id.clone() })
+                    hero_ctxs.push(.Some(ContextTarget.Album { album: album.clone() }))
                 }
                 .Artist { artist } => {
+                    if seen_keys.contains("r:${artist.browse_id}") { continue }
+                    let _ = seen_keys.insert("r:${artist.browse_id}")
                     titles.push(artist.name.clone())
                     subs.push("Artist")
                     thumbs.push(artist.thumbnail_url.clone())
                     msgs.push(Msg.OpenArtist { browse_id: artist.browse_id.clone() })
+                    hero_ctxs.push(.Some(ContextTarget.Artist { artist: artist.clone() }))
                 }
                 .Playlist { playlist } => {
+                    if seen_keys.contains("pl:${playlist.id}") { continue }
+                    let _ = seen_keys.insert("pl:${playlist.id}")
                     titles.push(playlist.title.clone())
                     subs.push("Playlist")
                     thumbs.push(playlist.thumbnail_url.clone())
                     msgs.push(Msg.OpenPlaylist { id: playlist.id.clone(), is_local: false })
+                    hero_ctxs.push(.Some(ContextTarget.Playlist { playlist: playlist.clone() }))
                 }
             }
         }
@@ -270,13 +352,13 @@ priv fn draw_home_hero_grid(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette
     v.col("hero_grid", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
         v.row("hr0", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
             for i in 0..std.num.min<u64>(n, 3) {
-                hero_pill_card(mut v, "hc_${i}", s, p, titles[i], subs[i], thumbs[i], i == 0, msgs[i].clone())
+                hero_pill_card(mut v, "hc_${i}", mut s, p, titles[i], subs[i], thumbs[i], i == 0, hero_ctxs[i].clone(), msgs[i].clone())
             }
         }
         if n > 3 {
             v.row("hr1", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
                 for i in 3..std.num.min<u64>(n, 6) {
-                    hero_pill_card(mut v, "hc_${i}", s, p, titles[i], subs[i], thumbs[i], false, msgs[i].clone())
+                    hero_pill_card(mut v, "hc_${i}", mut s, p, titles[i], subs[i], thumbs[i], false, hero_ctxs[i].clone(), msgs[i].clone())
                 }
             }
         }
@@ -286,12 +368,13 @@ priv fn draw_home_hero_grid(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette
 priv fn hero_pill_card(
     mut v: ui.View<Msg>,
     key: str,
-    s: AppState,
+    mut s: AppState,
     p: MaterialPalette,
     title: str,
     subtitle: str,
     thumb_url: str,
     is_favorites: bool,
+    ctx_opt: Option<ContextTarget>,
     move msg: Msg,
 ) {
     let tint = hero_card_tint(p, title)
@@ -304,14 +387,18 @@ priv fn hero_pill_card(
     let t_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
     let s_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.text_secondary) })
     v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 66.0 }, gap: 12.0, align: .Center, style: card_st }) { mut v =>
+        if v.hover_within(v.scope_id()) {
+            s.pointer_hovered = true
+            if ctx_opt is .Some(ct) { s.hovered_context = .Some(ct.clone()) }
+        }
         v.on_click(move msg)
         if is_favorites {
             let fav_st = v.style(ui.Style { bg: .Some(p.surface_elevated), radius: 7.0 })
             v.col("fav_ic", ui.Box { w: .Fixed { pt: 50.0 }, h: .Fixed { pt: 50.0 }, align: .Center, justify: .Center, style: fav_st }) { mut v =>
-                icon_heart(mut v, "h", 24.0, p.text, true)
+                icon_thumb_up(mut v, "h", 24.0, p.primary, true)
             }
         } else {
-            art_tile(mut v, "a", s, thumb_url, title, 50.0, 7.0, false)
+            art_tile(mut v, "a", mut s, thumb_url, title, 50.0, 7.0, false)
         }
         v.col("m", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
             v.text("t", trunc_text(title, 26), t_st)
@@ -320,7 +407,7 @@ priv fn hero_pill_card(
     }
 }
 
-priv fn quick_pick_cell(mut v: ui.View<Msg>, key: str, s: AppState, p: MaterialPalette, song: Song) {
+priv fn quick_pick_cell(mut v: ui.View<Msg>, key: str, mut s: AppState, p: MaterialPalette, song: Song) {
     let is_cur = match s.current_song {
         .Some(cs) => cs.id == song.id
         .None => false
@@ -335,13 +422,25 @@ priv fn quick_pick_cell(mut v: ui.View<Msg>, key: str, s: AppState, p: MaterialP
         font: ui.Font.sized(13.5, if is_cur { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
         color: .Some(if is_cur { p.primary } else { p.text })
     })
-    let a_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.text_muted) })
+    let a_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(p.text_muted)
+        hover_color: .Some(p.text)
+    })
+    let tag_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.text_muted) })
     v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 11.0, align: .Center, style: st }) { mut v =>
+        if v.hover_within(v.scope_id()) {
+            s.hovered_context = .Some(ContextTarget.Track { song: song.clone() })
+            s.pointer_hovered = true
+        }
         v.on_click(Msg.PlaySong { song: song.clone() })
-        art_tile(mut v, "a", s, song.thumbnail_url, song.title, 46.0, 6.0, false)
+        art_tile(mut v, "a", mut s, song.thumbnail_url, song.title, 46.0, 6.0, false)
         v.col("m", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
             v.text("t", trunc_text(song.title, 20), t_st)
-            v.text("s", trunc_text("Song · ${song.artist}", 22), a_st)
+            v.row("sr", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                v.text("sg", "Song ·", tag_st)
+                artist_link(mut v, "al", mut s, song.artist_id, song.artist, 17, 12.0, p)
+            }
         }
     }
 }
@@ -350,7 +449,7 @@ priv fn quick_pick_cell(mut v: ui.View<Msg>, key: str, s: AppState, p: MaterialP
 /// Row 1 pills: Playlists | Songs | Albums | Artists | Subscriptions | Uploads
 /// Row 2 source pills: All | YouTube Music | On this computer
 /// Dense multi-column square artwork grid!
-pub fn draw_library_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
+pub fn draw_library_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPalette) {
     let muted = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.text_muted) })
     let page_w = effective_page_width(s)
     let grid_gap: f32 = 10.0
@@ -406,7 +505,7 @@ pub fn draw_library_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette)
                                     let idx = r_ix + c
                                     if idx < items.len() {
                                         let pl = items[idx]
-                                        maple_square_card(mut v, "p_${idx}", s, p, pl.title, pl.author, pl.thumbnail_url, card_side, false, Msg.OpenPlaylist { id: pl.id.clone(), is_local: pl.is_local })
+                                        maple_square_card(mut v, "p_${idx}", mut s, p, pl.title, pl.author, pl.thumbnail_url, card_side, false, .Some(ContextTarget.Playlist { playlist: pl.clone() }), Msg.OpenPlaylist { id: pl.id.clone(), is_local: pl.is_local })
                                     }
                                 }
                             }
@@ -431,10 +530,26 @@ pub fn draw_library_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette)
                         let play_st = v.style(ui.Style { bg: .Some(p.pill_active_bg), color: .Some(p.pill_active_fg), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), radius: 14.0, corners: .Capsule, pad: ui.Insets.xy(14.0, 6.0) })
                         v.row("s_acts", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                             v.button_styled("pa", "Play All (${songs.len()})", play_st, Msg.PlayLibrarySongs { shuffle: false })
-                            v.button_styled("sh", "Shuffle", play_st, Msg.PlayLibrarySongs { shuffle: true })
+                            v.button_styled("sh", if s.settings.true_shuffle { "True Shuffle" } else { "Shuffle" }, play_st, Msg.PlayLibrarySongs { shuffle: true })
                         }
-                        for i in 0..std.num.min<u64>(songs.len(), 100) {
-                            song_row(mut v, "ls_${i}", s, p, songs[i], .Some(i + 1))
+                        let shown_lib = std.num.min<u64>(songs.len(), s.playlist_visible_limit)
+                        for i in 0..shown_lib {
+                            song_row(mut v, "ls_${i}", mut s, p, songs[i], .Some(i + 1))
+                        }
+                        if songs.len() > shown_lib {
+                            let more_st = v.style(ui.Style {
+                                bg: .Some(p.surface_container)
+                                hover_bg: .Some(p.surface_elevated)
+                                color: .Some(p.text)
+                                font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+                                radius: 14.0
+                                corners: .Capsule
+                                pad: ui.Insets.xy(16.0, 7.0)
+                            })
+                            v.row("lib_more", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .Center, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
+                                mark_pointer(mut v, mut s)
+                                v.button_styled("lm_btn", "Show 150 more (showing ${shown_lib} of ${songs.len()})", more_st, Msg.PlaylistLoadMore)
+                            }
                         }
                     }
                 }
@@ -451,7 +566,7 @@ pub fn draw_library_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette)
                                     let idx = r_ix + c
                                     if idx < albums.len() {
                                         let al = albums[idx]
-                                        maple_square_card(mut v, "a_${idx}", s, p, al.title, al.artist, al.thumbnail_url, card_side, false, Msg.OpenAlbum { browse_id: al.browse_id.clone() })
+                                        maple_square_card(mut v, "a_${idx}", mut s, p, al.title, al.artist, al.thumbnail_url, card_side, false, .Some(ContextTarget.Album { album: al.clone() }), Msg.OpenAlbum { browse_id: al.browse_id.clone() })
                                     }
                                 }
                             }
@@ -471,7 +586,7 @@ pub fn draw_library_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette)
                                     let idx = r_ix + c
                                     if idx < artists.len() {
                                         let ar = artists[idx]
-                                        maple_square_card(mut v, "ar_${idx}", s, p, ar.name, ar.subscribers, ar.thumbnail_url, card_side, true, Msg.OpenArtist { browse_id: ar.browse_id.clone() })
+                                        maple_square_card(mut v, "ar_${idx}", mut s, p, ar.name, ar.subscribers, ar.thumbnail_url, card_side, true, .Some(ContextTarget.Artist { artist: ar.clone() }), Msg.OpenArtist { browse_id: ar.browse_id.clone() })
                                     }
                                 }
                             }
@@ -486,27 +601,34 @@ pub fn draw_library_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette)
 }
 
 /// Explore Screen (YouTube Music Explore: New Releases, Charts, Moods).
-pub fn draw_explore_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
+pub fn draw_explore_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPalette) {
     let muted = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.text_muted) })
-    v.scroll("exp_scroll", ui.Box { w: .Fill, h: .Fill, gap: 18.0 }) { mut v =>
-        section_title(mut v, "eh", "Explore", p)
-        if s.explore_loading {
-            v.text("ld", "Loading YouTube Music Explore...", muted)
-        } else if s.explore_sections.is_empty() {
-            v.text("em", "Explore feed is loading...", muted)
-        } else {
-            for si in 0..s.explore_sections.len() {
-                let sec = s.explore_sections[si]
-                v.col("es_${si}", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
-                    section_title(mut v, "t", sec.title, p)
-                    let shown = std.num.min<u64>(sec.items.len(), 6)
-                    v.row("er", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                        for ii in 0..shown {
-                            match sec.items[ii] {
-                                .Track { song } => maple_square_card(mut v, "c_${ii}", s, p, song.title, song.artist, song.thumbnail_url, 126.0, false, Msg.PlaySong { song: song.clone() })
-                                .Album { album } => maple_square_card(mut v, "c_${ii}", s, p, album.title, album.artist, album.thumbnail_url, 126.0, false, Msg.OpenAlbum { browse_id: album.browse_id.clone() })
-                                .Artist { artist } => maple_square_card(mut v, "c_${ii}", s, p, artist.name, artist.subscribers, artist.thumbnail_url, 126.0, true, Msg.OpenArtist { browse_id: artist.browse_id.clone() })
-                                .Playlist { playlist } => maple_square_card(mut v, "c_${ii}", s, p, playlist.title, playlist.song_count, playlist.thumbnail_url, 126.0, false, Msg.OpenPlaylist { id: playlist.id.clone(), is_local: false })
+    let page_w = effective_page_width(s)
+    let (shelf_n, shelf_side) = flush_shelf_metrics(page_w, 10.0, 7)
+    v.scroll("exp_scroll", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        v.col("exp_c", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            v.col("exp_p", ui.Box { w: .Fixed { pt: page_w }, h: .Hug, gap: 18.0 }) { mut v =>
+                section_title(mut v, "eh", "Explore", p)
+                if s.explore_loading {
+                    v.text("ld", "Loading YouTube Music Explore...", muted)
+                } else if s.explore_sections.is_empty() {
+                    v.text("em", "Explore feed is loading...", muted)
+                } else {
+                    let n_sec = s.explore_sections.len()
+                    for si in 0..n_sec {
+                        let sec = s.explore_sections[si].clone()
+                        v.col("es_${si}", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                            section_title(mut v, "t", sec.title, p)
+                            let shown = std.num.min<u64>(sec.items.len(), shelf_n)
+                            v.row("er", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                                for ii in 0..shown {
+                                    match sec.items[ii] {
+                                        .Track { song } => maple_song_card(mut v, "c_${ii}", mut s, p, song.clone(), shelf_side)
+                                        .Album { album } => maple_square_card(mut v, "c_${ii}", mut s, p, album.title, album.artist, album.thumbnail_url, shelf_side, false, .Some(ContextTarget.Album { album: album.clone() }), Msg.OpenAlbum { browse_id: album.browse_id.clone() })
+                                        .Artist { artist } => maple_square_card(mut v, "c_${ii}", mut s, p, artist.name, artist.subscribers, artist.thumbnail_url, shelf_side, true, .Some(ContextTarget.Artist { artist: artist.clone() }), Msg.OpenArtist { browse_id: artist.browse_id.clone() })
+                                        .Playlist { playlist } => maple_square_card(mut v, "c_${ii}", mut s, p, playlist.title, playlist.song_count, playlist.thumbnail_url, shelf_side, false, .Some(ContextTarget.Playlist { playlist: playlist.clone() }), Msg.OpenPlaylist { id: playlist.id.clone(), is_local: false })
+                                    }
+                                }
                             }
                         }
                     }
@@ -517,7 +639,7 @@ pub fn draw_explore_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette)
 }
 
 /// On This Computer Screen (Local MP3/FLAC/M4A/WAV/OGG/Opus folder scanner & player — Maple style!).
-pub fn draw_local_files_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
+pub fn draw_local_files_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPalette) {
     let muted = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.text_muted) })
     let field_st = v.style(ui.Style { bg: .Some(p.surface_container), border_w: 1.0, border: .Some(p.border), color: .Some(p.text), radius: 8.0, pad: ui.Insets.xy(10.0, 6.0) })
     let btn_st = v.style(ui.Style { bg: .Some(p.pill_active_bg), color: .Some(p.pill_active_fg), font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), radius: 8.0, pad: ui.Insets.xy(14.0, 7.0) })
@@ -532,8 +654,10 @@ pub fn draw_local_files_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPale
             if s.local_songs.is_empty() {
                 v.text("em", "Point to any folder containing MP3, FLAC, M4A, WAV, OGG, or Opus files and click Rescan Folder. Sidecar .ttml and .lrc lyrics load automatically!", muted)
             } else {
-                for i in 0..s.local_songs.len() {
-                    song_row(mut v, "lf_${i}", s, p, s.local_songs[i], .Some(i + 1))
+                let n = s.local_songs.len()
+                for i in 0..n {
+                    let ls = s.local_songs[i].clone()
+                    song_row(mut v, "lf_${i}", mut s, p, ls, .Some(i + 1))
                 }
             }
         }
@@ -541,7 +665,7 @@ pub fn draw_local_files_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPale
 }
 
 /// History Screen (Unified Local + Cloud YouTube Music Play History + Listening Stats summary).
-pub fn draw_history_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
+pub fn draw_history_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPalette) {
     let muted = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.text_muted) })
     let clr_st = v.style(ui.Style { bg: .Some(p.surface_container), color: .Some(p.text_secondary), font: ui.Font.sized(12.0, ui.FACE_MEDIUM), radius: 8.0, pad: ui.Insets.xy(12.0, 5.0) })
     let mins = s.stats.total_ms / 60_000
@@ -557,14 +681,18 @@ pub fn draw_history_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette)
         }
         v.scroll("hs", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
             if !s.history.is_empty() {
-                for i in 0..s.history.len() {
-                    song_row(mut v, "hl_${i}", s, p, s.history[i].song, .None)
+                let nh = s.history.len()
+                for i in 0..nh {
+                    let hs = s.history[i].song.clone()
+                    song_row(mut v, "hl_${i}", mut s, p, hs, .None)
                 }
             }
             if !s.cloud.history.is_empty() {
                 section_title(mut v, "ch", "YouTube Music Account History", p)
-                for i in 0..s.cloud.history.len() {
-                    song_row(mut v, "hc_${i}", s, p, s.cloud.history[i], .None)
+                let nc = s.cloud.history.len()
+                for i in 0..nc {
+                    let cs = s.cloud.history[i].clone()
+                    song_row(mut v, "hc_${i}", mut s, p, cs, .None)
                 }
             }
             if s.history.is_empty() && s.cloud.history.is_empty() {
@@ -575,7 +703,7 @@ pub fn draw_history_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette)
 }
 
 /// Search Screen (Filter chips + Suggestions + Artists + Songs + Albums + Videos + Playlists).
-pub fn draw_search_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
+pub fn draw_search_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPalette) {
     let muted = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.text_muted) })
     let sug_st = v.style(ui.Style { bg: .Some(p.surface), hover_bg: .Some(p.surface_container), color: .Some(p.text), font: ui.Font.sized(13.0, ui.FACE_REGULAR), radius: 8.0, pad: ui.Insets.xy(12.0, 7.0) })
 
@@ -610,13 +738,18 @@ pub fn draw_search_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) 
             } else {
                 if !s.search_results.artists.is_empty() && (s.search_filter == .All || s.search_filter == .Artists) {
                     section_title(mut v, "ha", "Artists", p)
-                    for i in 0..std.num.min<u64>(s.search_results.artists.len(), 4) {
-                        let ar = s.search_results.artists[i]
+                    let n_sar = std.num.min<u64>(s.search_results.artists.len(), 4)
+                    for i in 0..n_sar {
+                        let ar = s.search_results.artists[i].clone()
                         let rst = v.style(ui.Style { hover_bg: .Some(p.hover), radius: 8.0, pad: ui.Insets.xy(10.0, 6.0) })
                         let nst = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(p.text) })
                         v.row("ar_${i}", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, style: rst }) { mut v =>
+                            if v.hover_within(v.scope_id()) {
+                                s.pointer_hovered = true
+                                s.hovered_context = .Some(ContextTarget.Artist { artist: ar.clone() })
+                            }
                             v.on_click(Msg.OpenArtist { browse_id: ar.browse_id.clone() })
-                            art_tile(mut v, "a", s, ar.thumbnail_url, ar.name, 46.0, 23.0, true)
+                            art_tile(mut v, "a", mut s, ar.thumbnail_url, ar.name, 46.0, 23.0, true)
                             v.col("m", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                                 v.text("n", ar.name, nst)
                                 v.text("s", ar.subscribers, muted)
@@ -626,31 +759,37 @@ pub fn draw_search_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) 
                 }
                 if !s.search_results.songs.is_empty() && (s.search_filter == .All || s.search_filter == .Songs) {
                     section_title(mut v, "hs", "Songs", p)
-                    for i in 0..std.num.min<u64>(s.search_results.songs.len(), 20) {
-                        song_row(mut v, "ss_${i}", s, p, s.search_results.songs[i], .None)
+                    let n_ss = std.num.min<u64>(s.search_results.songs.len(), 20)
+                    for i in 0..n_ss {
+                        let sg = s.search_results.songs[i].clone()
+                        song_row(mut v, "ss_${i}", mut s, p, sg, .None)
                     }
                 }
                 if !s.search_results.albums.is_empty() && (s.search_filter == .All || s.search_filter == .Albums) {
                     section_title(mut v, "hal", "Albums", p)
+                    let n_sal = std.num.min<u64>(s.search_results.albums.len(), 5)
                     v.row("alr", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                        for i in 0..std.num.min<u64>(s.search_results.albums.len(), 5) {
-                            let al = s.search_results.albums[i]
-                            maple_square_card(mut v, "al_${i}", s, p, al.title, al.artist, al.thumbnail_url, 126.0, false, Msg.OpenAlbum { browse_id: al.browse_id.clone() })
+                        for i in 0..n_sal {
+                            let al = s.search_results.albums[i].clone()
+                            maple_square_card(mut v, "al_${i}", mut s, p, al.title, al.artist, al.thumbnail_url, 126.0, false, .Some(ContextTarget.Album { album: al.clone() }), Msg.OpenAlbum { browse_id: al.browse_id.clone() })
                         }
                     }
                 }
                 if !s.search_results.videos.is_empty() && (s.search_filter == .All || s.search_filter == .Videos) {
                     section_title(mut v, "hv", "Videos", p)
-                    for i in 0..std.num.min<u64>(s.search_results.videos.len(), 12) {
-                        song_row(mut v, "sv_${i}", s, p, s.search_results.videos[i], .None)
+                    let n_sv = std.num.min<u64>(s.search_results.videos.len(), 12)
+                    for i in 0..n_sv {
+                        let sg = s.search_results.videos[i].clone()
+                        song_row(mut v, "sv_${i}", mut s, p, sg, .None)
                     }
                 }
                 if !s.search_results.playlists.is_empty() && (s.search_filter == .All || s.search_filter == .Playlists) {
                     section_title(mut v, "hpl", "Playlists", p)
+                    let n_spl = std.num.min<u64>(s.search_results.playlists.len(), 5)
                     v.row("plr", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                        for i in 0..std.num.min<u64>(s.search_results.playlists.len(), 5) {
-                            let pl = s.search_results.playlists[i]
-                            maple_square_card(mut v, "pl_${i}", s, p, pl.title, pl.song_count, pl.thumbnail_url, 126.0, false, Msg.OpenPlaylist { id: pl.id.clone(), is_local: false })
+                        for i in 0..n_spl {
+                            let pl = s.search_results.playlists[i].clone()
+                            maple_square_card(mut v, "pl_${i}", mut s, p, pl.title, pl.song_count, pl.thumbnail_url, 126.0, false, .Some(ContextTarget.Playlist { playlist: pl.clone() }), Msg.OpenPlaylist { id: pl.id.clone(), is_local: false })
                         }
                     }
                 }
@@ -659,92 +798,437 @@ pub fn draw_search_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) 
     }
 }
 
-pub fn draw_album_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
+pub fn draw_album_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPalette) {
     let muted = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.text_muted) })
+    let ar_link = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_MEDIUM), color: .Some(p.text_secondary), hover_color: .Some(p.text) })
     if s.detail_loading { v.text("ld", "Loading album...", muted); return }
-    let .Some(detail) = s.current_album else { v.text("em", "No album selected.", muted); return }
-    let title_st = v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_BOLD), color: .Some(p.text) })
+    let .Some(detail_ro) = s.current_album else { v.text("em", "No album selected.", muted); return }
+    let detail = detail_ro.clone()
+    let page_w = effective_page_width(s)
+    let title_st = v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_BOLD), color: .Some(p.text) })
     let play_st = v.style(ui.Style { bg: .Some(p.pill_active_bg), color: .Some(p.pill_active_fg), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), radius: 18.0, corners: .Capsule, pad: ui.Insets.xy(22.0, 9.0) })
     let shuf_st = v.style(ui.Style { bg: .Some(p.surface_container), color: .Some(p.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), radius: 18.0, corners: .Capsule, pad: ui.Insets.xy(22.0, 9.0) })
 
-    v.scroll("alb_sc", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
-        v.row("hero", ui.Box { w: .Fill, h: .Hug, gap: 20.0, align: .Center, pad: ui.Insets.xy(4.0, 8.0) }) { mut v =>
-            art_tile(mut v, "c", s, detail.album.thumbnail_url, detail.album.title, 154.0, 10.0, false)
-            v.col("m", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                v.text("t", detail.album.title, title_st)
-                v.text("a", "${detail.album.artist} · ${detail.album.year} · ${detail.songs.len()} tracks", muted)
-                v.row("b", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
-                    v.button_styled("p", "Play", play_st, Msg.PlayAlbumAll { shuffle: false })
-                    v.button_styled("s", "Shuffle", shuf_st, Msg.PlayAlbumAll { shuffle: true })
+    v.scroll("alb_sc", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        v.col("alb_c", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            v.col("alb_p", ui.Box { w: .Fixed { pt: page_w }, h: .Hug, gap: 14.0 }) { mut v =>
+                v.row("hero", ui.Box { w: .Fill, h: .Hug, gap: 20.0, align: .Center, pad: ui.Insets.xy(4.0, 8.0) }) { mut v =>
+                    if v.hover_within(v.scope_id()) {
+                        s.hovered_context = .Some(ContextTarget.Album { album: detail.album.clone() })
+                    }
+                    art_tile(mut v, "c", mut s, detail.album.thumbnail_url, detail.album.title, 168.0, 10.0, false)
+                    v.col("m", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                        v.text("t", detail.album.title, title_st)
+                        v.row("meta_r", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            artist_link(mut v, "ar_btn", mut s, detail.album.artist_id, detail.album.artist, 36, 13.5, p)
+                            v.text("y", "· ${detail.album.year} · ${detail.songs.len()} tracks", muted)
+                        }
+                        v.row("b", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                            v.button_styled("p", "Play", play_st, Msg.PlayAlbumAll { shuffle: false })
+                            v.button_styled("s", "Shuffle", shuf_st, Msg.PlayAlbumAll { shuffle: true })
+                        }
+                    }
                 }
+                for i in 0..detail.songs.len() {
+                    song_row(mut v, "at_${i}", mut s, p, detail.songs[i].clone(), .Some(i + 1))
+                }
+                v.spacer("end", .Fill, .Fixed { pt: 24.0 })
             }
-        }
-        for i in 0..detail.songs.len() {
-            song_row(mut v, "at_${i}", s, p, detail.songs[i], .Some(i + 1))
         }
     }
 }
 
-pub fn draw_artist_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
+/// Upgraded Maple Artist Page (EXACT match to Reference 2!):
+/// Ambient banner hero + large circular avatar + Play/Shuffle/Radio pills -> Favorites count ->
+/// Bordered Popular track table (# | Title | Artist | Album | Length + Show all) ->
+/// Releases filter pills (All | Albums | Singles) & multi-column release grid -> About the artist card!
+pub fn draw_artist_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPalette) {
     let muted = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.text_muted) })
-    if s.detail_loading { v.text("ld", "Loading artist...", muted); return }
-    let .Some(detail) = s.current_artist else { v.text("em", "No artist selected.", muted); return }
-    let name_st = v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_BOLD), color: .Some(p.text) })
-    let shuf_st = v.style(ui.Style { bg: .Some(p.pill_active_bg), color: .Some(p.pill_active_fg), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), radius: 18.0, corners: .Capsule, pad: ui.Insets.xy(22.0, 9.0) })
-    let rad_st = v.style(ui.Style { bg: .Some(p.surface_container), color: .Some(p.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), radius: 18.0, corners: .Capsule, pad: ui.Insets.xy(22.0, 9.0) })
+    if s.detail_loading { v.text("ld", "Loading artist page...", muted); return }
+    let .Some(detail_ro) = s.current_artist else { v.text("em", "No artist selected.", muted); return }
+    let detail = detail_ro.clone()
+    let page_w = effective_page_width(s)
+    let (rel_cols, rel_side) = flush_shelf_metrics(page_w, 12.0, 7)
 
-    v.scroll("art_sc", ui.Box { w: .Fill, h: .Fill, gap: 16.0 }) { mut v =>
-        v.row("hero", ui.Box { w: .Fill, h: .Hug, gap: 18.0, align: .Center, pad: ui.Insets.xy(4.0, 8.0) }) { mut v =>
-            art_tile(mut v, "av", s, detail.artist.thumbnail_url, detail.artist.name, 120.0, 60.0, true)
-            v.col("m", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                v.text("n", detail.artist.name, name_st)
-                if !detail.artist.subscribers.is_empty() { v.text("sub", detail.artist.subscribers, muted) }
-                v.row("b", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
-                    v.button_styled("sh", "Shuffle", shuf_st, Msg.PlayArtistShuffle)
-                    v.button_styled("rd", "Radio", rad_st, Msg.StartArtistRadio)
-                }
-            }
+    let name_st = v.style(ui.Style { font: ui.Font.sized(32.0, ui.FACE_BOLD), color: .Some(p.text) })
+    let play_pill = v.style(ui.Style {
+        bg: .Some(p.pill_active_bg)
+        hover_bg: .Some(p.pill_active_bg.with_alpha(0.88))
+        color: .Some(p.pill_active_fg)
+        font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD)
+        radius: 16.0
+        corners: .Capsule
+        pad: ui.Insets.xy(18.0, 8.0)
+    })
+    let sec_pill = v.style(ui.Style {
+        bg: .Some(p.surface_container)
+        hover_bg: .Some(p.surface_elevated)
+        border_w: 1.0
+        border: .Some(p.border)
+        color: .Some(p.text)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        radius: 16.0
+        corners: .Capsule
+        pad: ui.Insets.xy(14.0, 8.0)
+    })
+    let table_card = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 12.0
+        pad: ui.Insets.xy(12.0, 10.0)
+    })
+    let tbl_hdr_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(p.text_muted) })
+    let about_card = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 14.0
+        pad: ui.Insets.all(18.0)
+    })
+
+    // Count user liked songs by this artist (both cloud Liked Music + local DB)
+    let fav_count: u64 = 0
+    let seen_fav: Set<str> = Set.new()
+    for cs in s.cloud.liked_songs {
+        if cs.artist.contains(detail.artist.name) && !seen_fav.contains(cs.id) {
+            let _ = seen_fav.insert(cs.id.clone())
+            fav_count += 1
         }
-        if !detail.songs.is_empty() {
-            section_title(mut v, "hs", "Songs", p)
-            for i in 0..std.num.min<u64>(detail.songs.len(), 12) {
-                song_row(mut v, "as_${i}", s, p, detail.songs[i], .None)
-            }
+    }
+    for ls in s.library_songs {
+        if ls.liked && ls.artist.contains(detail.artist.name) && !seen_fav.contains(ls.id) {
+            let _ = seen_fav.insert(ls.id.clone())
+            fav_count += 1
         }
-        if !detail.albums.is_empty() {
-            section_title(mut v, "ha", "Albums", p)
-            v.row("ar", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                for i in 0..std.num.min<u64>(detail.albums.len(), 5) {
-                    let al = detail.albums[i]
-                    maple_square_card(mut v, "aa_${i}", s, p, al.title, al.year, al.thumbnail_url, 126.0, false, Msg.OpenAlbum { browse_id: al.browse_id.clone() })
+    }
+
+    v.scroll("art_sc", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        v.col("art_c", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            v.col("art_p", ui.Box { w: .Fixed { pt: page_w }, h: .Hug, gap: 22.0 }) { mut v =>
+                // 1. Hero Header with soft ambient backdrop tint + circular avatar + Play / Shuffle / Radio pills
+                let banner_st = v.style(ui.Style {
+                    bg: .Some(p.surface_container.with_alpha(0.55))
+                    border_w: 1.0
+                    border: .Some(p.border.with_alpha(0.5))
+                    radius: 16.0
+                    pad: ui.Insets.xy(24.0, 22.0)
+                })
+                v.row("hero", ui.Box { w: .Fill, h: .Hug, gap: 22.0, align: .Center, style: banner_st }) { mut v =>
+                    if v.hover_within(v.scope_id()) {
+                        s.hovered_context = .Some(ContextTarget.Artist { artist: detail.artist.clone() })
+                    }
+                    art_tile(mut v, "av", mut s, detail.artist.thumbnail_url, detail.artist.name, 128.0, 64.0, true)
+                    v.col("m", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                        v.text("n", detail.artist.name, name_st)
+                        if !detail.artist.subscribers.is_empty() {
+                            v.text("sub", detail.artist.subscribers, muted)
+                        }
+                        v.row("b", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                            v.row("play_b", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center, style: play_pill }) { mut v =>
+                                v.on_click(Msg.PlayArtistAll)
+                                icon_play(mut v, "ic", 15.0, p.pill_active_fg)
+                                let pt_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(p.pill_active_fg) })
+                                v.text("l", "Play", pt_st)
+                            }
+                            v.row("shuf_b", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: sec_pill }) { mut v =>
+                                v.on_click(Msg.PlayArtistShuffle)
+                                icon_shuffle(mut v, "ic", 15.0, p.text)
+                                let st_t = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(p.text) })
+                                v.text("l", "Shuffle", st_t)
+                            }
+                            v.row("rad_b", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center, style: sec_pill }) { mut v =>
+                                v.on_click(Msg.StartArtistRadio)
+                                icon_radio(mut v, "ic", 15.0, p.text)
+                                let st_t = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(p.text) })
+                                v.text("l", "Radio", st_t)
+                            }
+                        }
+                    }
                 }
+
+                if fav_count > 0 {
+                    let fav_bar = v.style(ui.Style { hover_bg: .Some(p.hover), radius: 9.0, pad: ui.Insets.xy(10.0, 8.0) })
+                    let fav_t = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(p.text_secondary) })
+                    v.row("fav_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: fav_bar }) { mut v =>
+                        v.on_click(Msg.SetLibraryTab { tab: .Songs })
+                        icon_thumb_up(mut v, "h", 16.0, p.text_secondary, true)
+                        v.text("fc", "${fav_count} liked songs in your library", fav_t)
+                        v.space()
+                        icon_chevron_right(mut v, "ch", 14.0, p.text_muted)
+                    }
+                }
+
+                // 2. Popular Track Table Card (exact Reference 2!)
+                if !detail.songs.is_empty() {
+                    v.col("pop_sec", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                        section_title(mut v, "hs", "Popular", p)
+                        v.col("pop_tbl", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: table_card }) { mut v =>
+                            v.row("th", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, pad: ui.Insets.xy(10.0, 4.0) }) { mut v =>
+                                v.col("c0", ui.Box { w: .Fixed { pt: 32.0 }, h: .Hug, align: .Center }) { mut v => v.text("h", "#", tbl_hdr_st) }
+                                v.text("h1", "Title", tbl_hdr_st)
+                                v.space()
+                                v.text("h2", "Actions", tbl_hdr_st)
+                            }
+                            popover_divider(mut v, "td0")
+                            let limit = if s.artist_show_all_songs { detail.songs.len() } else { std.num.min<u64>(detail.songs.len(), 5) }
+                            for i in 0..limit {
+                                song_row(mut v, "as_${i}", mut s, p, detail.songs[i].clone(), .Some(i + 1))
+                            }
+                            if detail.songs.len() > 5 {
+                                let more_st = v.style(ui.Style {
+                                    hover_bg: .Some(p.hover)
+                                    color: .Some(p.text_secondary)
+                                    font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+                                    radius: 7.0
+                                    pad: ui.Insets.xy(10.0, 6.0)
+                                })
+                                v.button_styled("show_all", if s.artist_show_all_songs { "Show less" } else { "Show all (${detail.songs.len()})" }, more_st, Msg.ToggleArtistShowAllSongs)
+                            }
+                        }
+                    }
+                }
+
+                // 3. Releases Section with Filter Pills (All | Albums | Singles) & Multi-Column Grid (exact Reference 2!)
+                let releases: Vec<AlbumSummary> = []
+                if s.artist_release_filter == 0u8 || s.artist_release_filter == 1u8 {
+                    for al in detail.albums { releases.push(al.clone()) }
+                }
+                if s.artist_release_filter == 0u8 || s.artist_release_filter == 2u8 {
+                    for sg in detail.singles { releases.push(sg.clone()) }
+                }
+                if !releases.is_empty() {
+                    v.col("rel_sec", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                        section_title(mut v, "hr", "Releases", p)
+                        v.row("rel_f", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                            maple_pill_chip(mut v, "rf0", "All", s.artist_release_filter == 0u8, p, Msg.SetArtistReleaseFilter { filter: 0u8 })
+                            maple_pill_chip(mut v, "rf1", "Albums", s.artist_release_filter == 1u8, p, Msg.SetArtistReleaseFilter { filter: 1u8 })
+                            maple_pill_chip(mut v, "rf2", "Singles & EPs", s.artist_release_filter == 2u8, p, Msg.SetArtistReleaseFilter { filter: 2u8 })
+                        }
+                        let r_ix: u64 = 0
+                        while r_ix < releases.len() {
+                            v.row("rr_${r_ix}", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                                for c in 0..rel_cols {
+                                    let idx = r_ix + c
+                                    if idx < releases.len() {
+                                        let al = releases[idx]
+                                        let sub = if al.year.is_empty() { detail.artist.name.clone() } else { "${al.year} · ${detail.artist.name}" }
+                                        maple_square_card(mut v, "aa_${idx}", mut s, p, al.title, sub, al.thumbnail_url, rel_side, false, .Some(ContextTarget.Album { album: al.clone() }), Msg.OpenAlbum { browse_id: al.browse_id.clone() })
+                                    }
+                                }
+                            }
+                            r_ix += rel_cols
+                        }
+                    }
+                }
+
+                // 4. About the Artist Card (multi-line wrapped + Show more / Show less toggle; hidden completely when empty!)
+                let clean_desc = detail.description.trim()
+                if !clean_desc.is_empty() {
+                    let ab_hdr = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(p.text_muted) })
+                    let ab_nm = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_BOLD), color: .Some(p.text) })
+                    let ab_bio = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(p.text_secondary) })
+                    let bio_more_st = v.style(ui.Style {
+                        bg: .Some(p.surface_container)
+                        hover_bg: .Some(p.surface_elevated)
+                        color: .Some(p.text)
+                        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+                        radius: 12.0
+                        corners: .Capsule
+                        pad: ui.Insets.xy(12.0, 5.0)
+                    })
+                    let max_cols: u64 = std.num.clamp<u64>(((page_w - 132.0) / 6.6).to_u64(), 56u64, 128u64)
+                    let bio_lines: Vec<str> = []
+                    for para in clean_desc.lines() {
+                        let pt_s = para.trim()
+                        if pt_s.is_empty() { continue }
+                        for wl in wrap_lyric_text(pt_s, max_cols) {
+                            bio_lines.push(wl.clone())
+                        }
+                    }
+                    let is_truncated = !s.artist_show_full_bio && bio_lines.len() > 4
+                    let shown_n = if s.artist_show_full_bio { bio_lines.len() } else { std.num.min<u64>(bio_lines.len(), 4) }
+                    v.row("about_card", ui.Box { w: .Fill, h: .Hug, gap: 18.0, align: .Start, style: about_card }) { mut v =>
+                        art_tile(mut v, "ab_av", mut s, detail.artist.thumbnail_url, detail.artist.name, 68.0, 34.0, true)
+                        v.col("ab_m", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                            v.text("h", "About the artist", ab_hdr)
+                            v.text("n", detail.artist.name, ab_nm)
+                            v.col("bio_lines", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                for bi in 0..shown_n {
+                                    let line_txt = if is_truncated && bi + 1 == shown_n { "${bio_lines[bi]}..." } else { bio_lines[bi].clone() }
+                                    v.text("d_${bi}", line_txt, ab_bio)
+                                }
+                            }
+                            if bio_lines.len() > 4 {
+                                v.row("bio_tog_w", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                                    mark_pointer(mut v, mut s)
+                                    v.button_styled("bio_tog", if s.artist_show_full_bio { "Show less" } else { "Show more" }, bio_more_st, Msg.ToggleArtistFullBio)
+                                }
+                            }
+                        }
+                    }
+                }
+                v.spacer("end", .Fill, .Fixed { pt: 28.0 })
             }
         }
     }
 }
 
-pub fn draw_playlist_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
+pub fn draw_playlist_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPalette) {
     let muted = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.text_muted) })
     if s.detail_loading { v.text("ld", "Loading playlist...", muted); return }
-    let .Some(detail) = s.current_playlist else { v.text("em", "No playlist selected.", muted); return }
-    let title_st = v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_BOLD), color: .Some(p.text) })
-    let play_st = v.style(ui.Style { bg: .Some(p.pill_active_bg), color: .Some(p.pill_active_fg), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), radius: 18.0, corners: .Capsule, pad: ui.Insets.xy(22.0, 9.0) })
-    let shuf_st = v.style(ui.Style { bg: .Some(p.surface_container), color: .Some(p.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), radius: 18.0, corners: .Capsule, pad: ui.Insets.xy(22.0, 9.0) })
+    let .Some(detail_ro) = s.current_playlist else { v.text("em", "No playlist selected.", muted); return }
+    let detail = detail_ro.clone()
+    let page_w = effective_page_width(s)
+    let show_album_col = page_w >= 760.0
 
-    v.scroll("pl_sc", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
-        v.row("hero", ui.Box { w: .Fill, h: .Hug, gap: 18.0, align: .Center, pad: ui.Insets.xy(4.0, 8.0) }) { mut v =>
-            art_tile(mut v, "c", s, detail.playlist.thumbnail_url, detail.playlist.title, 140.0, 10.0, false)
-            v.col("m", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                v.text("t", detail.playlist.title, title_st)
-                v.text("s", "${detail.playlist.author} · ${detail.songs.len()} songs", muted)
-                v.row("b", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
-                    v.button_styled("p", "Play All", play_st, Msg.PlayPlaylistAll { shuffle: false })
-                    v.button_styled("sh", "Shuffle", shuf_st, Msg.PlayPlaylistAll { shuffle: true })
+    // Calculate total playlist duration (e.g. "63 songs · 3h 50m")
+    let total_sec: u64 = 0
+    for sn in detail.songs { total_sec += sn.duration_sec }
+    let total_min = total_sec / 60
+    let dur_str = if total_min >= 60 {
+        "${total_min / 60}h ${total_min % 60}m"
+    } else if total_min > 0 {
+        "${total_min}m"
+    } else {
+        ""
+    }
+    let count_meta = if !dur_str.is_empty() {
+        "${detail.songs.len()} songs · ${dur_str}"
+    } else {
+        "${detail.songs.len()} songs"
+    }
+
+    // Ambient hero tint derived from the playlist cover's dominant seed color (exact Maple reference!)
+    let pl_seed = s.art_seeds.lookup(canonical_art_key(detail.playlist.thumbnail_url)) ?? s.active_seed
+    let hero_bg = if p.is_dark {
+        ui.Color.srgb(
+            std.num.clamp<u64>((pl_seed.r.to_u64() * 26) / 100 + 18, 18, 68).to_u8(),
+            std.num.clamp<u64>((pl_seed.g.to_u64() * 24) / 100 + 16, 16, 62).to_u8(),
+            std.num.clamp<u64>((pl_seed.b.to_u64() * 24) / 100 + 18, 18, 66).to_u8(),
+            0.78,
+        )
+    } else {
+        p.surface_container
+    }
+    let hero_st = v.style(ui.Style {
+        bg: .Some(hero_bg)
+        border_w: 1.0
+        border: .Some(p.border.with_alpha(0.55))
+        radius: 16.0
+        pad: ui.Insets.xy(24.0, 22.0)
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_BOLD), color: .Some(p.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.text_secondary) })
+    let play_pill = v.style(ui.Style {
+        bg: .Some(p.pill_active_bg)
+        hover_bg: .Some(p.pill_active_bg.with_alpha(0.88))
+        radius: 18.0
+        corners: .Capsule
+        pad: ui.Insets.xy(20.0, 8.0)
+    })
+    let shuf_pill = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.10))
+        hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.16))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.12))
+        radius: 18.0
+        corners: .Capsule
+        pad: ui.Insets.xy(16.0, 8.0)
+    })
+    let icon_pill = v.style(ui.Style {
+        hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.10))
+        radius: 16.0
+        corners: .Circle
+        pad: ui.Insets.all(8.0)
+    })
+    let table_card = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 12.0
+        pad: ui.Insets.xy(10.0, 8.0)
+    })
+    let th_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(p.text_muted) })
+
+    v.scroll("pl_sc", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        v.col("pl_c", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+            v.col("pl_p", ui.Box { w: .Fixed { pt: page_w }, h: .Hug, gap: 18.0 }) { mut v =>
+                // 1. Maple Ambient-Tinted Playlist Hero Banner
+                v.row("hero", ui.Box { w: .Fill, h: .Hug, gap: 22.0, align: .End, style: hero_st }) { mut v =>
+                    if v.hover_within(v.scope_id()) {
+                        s.hovered_context = .Some(ContextTarget.Playlist { playlist: detail.playlist.clone() })
+                    }
+                    art_tile(mut v, "c", mut s, detail.playlist.thumbnail_url, detail.playlist.title, 176.0, 10.0, false)
+                    v.col("m", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        v.text("t", detail.playlist.title, title_st)
+                        let author_line = if detail.playlist.author.is_empty() { "Playlist" } else { "Playlist · ${detail.playlist.author}" }
+                        v.text("au", author_line, sub_st)
+                        let live_meta = if s.playlist_loading_more { "${count_meta} · Loading full playlist..." } else { count_meta }
+                        v.text("cnt", live_meta, muted)
+                        v.spacer("bs", .Fill, .Fixed { pt: 6.0 })
+                        v.row("b", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                            v.row("p", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center, style: play_pill }) { mut v =>
+                                mark_pointer(mut v, mut s)
+                                v.on_click(Msg.PlayPlaylistAll { shuffle: false })
+                                icon_play(mut v, "ic", 15.0, p.pill_active_fg)
+                                let pt_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(p.pill_active_fg) })
+                                v.text("l", "Play", pt_st)
+                            }
+                            v.row("sh", ui.Box { w: .Hug, h: .Hug, gap: 7.0, align: .Center, style: shuf_pill }) { mut v =>
+                                mark_pointer(mut v, mut s)
+                                v.on_click(Msg.PlayPlaylistAll { shuffle: true })
+                                icon_shuffle(mut v, "ic", 15.0, p.text)
+                                let st_t = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_MEDIUM), color: .Some(p.text) })
+                                v.text("l", if s.settings.true_shuffle { "True Shuffle" } else { "Shuffle" }, st_t)
+                            }
+                            if !detail.songs.is_empty() {
+                                v.col("dl", ui.Box { w: .Hug, h: .Hug, style: icon_pill }) { mut v =>
+                                    mark_pointer(mut v, mut s)
+                                    v.on_click(Msg.DownloadSong { song: detail.songs[0].clone() })
+                                    icon_download(mut v, "ic", 18.0, p.text_secondary, false)
+                                }
+                            }
+                        }
+                    }
                 }
+
+                // 2. Bordered Multi-Column Track Table (# | Title | Artist | Album | Length)
+                // Windowed rendering (`playlist_visible_limit`) keeps 2,500+ song Liked Music playlists buttery 60 FPS!
+                let shown_pl = std.num.min<u64>(detail.songs.len(), s.playlist_visible_limit)
+                v.col("pl_tbl", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: table_card }) { mut v =>
+                    v.row("th", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+                        v.col("c0", ui.Box { w: .Fixed { pt: 28.0 }, h: .Hug, align: .Center }) { mut v => v.text("h", "#", th_st) }
+                        v.row("c1", ui.Box { w: .Fill, h: .Hug }) { mut v => v.text("h", "Title", th_st) }
+                        v.col("c2", ui.Box { w: .Fixed { pt: 175.0 }, h: .Hug, align: .Start }) { mut v => v.text("h", "Artist", th_st) }
+                        if show_album_col {
+                            v.col("c3", ui.Box { w: .Fixed { pt: 195.0 }, h: .Hug, align: .Start }) { mut v => v.text("h", "Album", th_st) }
+                        }
+                        v.col("c4", ui.Box { w: .Fixed { pt: 76.0 }, h: .Hug, align: .End }) { mut v => v.text("h", "Length", th_st) }
+                    }
+                    popover_divider(mut v, "pl_d0")
+                    for i in 0..shown_pl {
+                        playlist_table_row(mut v, "ps_${i}", mut s, p, detail.songs[i].clone(), i + 1, show_album_col)
+                    }
+                    if detail.songs.len() > shown_pl {
+                        let more_st = v.style(ui.Style {
+                            bg: .Some(p.surface_container)
+                            hover_bg: .Some(p.surface_elevated)
+                            color: .Some(p.text)
+                            font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+                            radius: 14.0
+                            corners: .Capsule
+                            pad: ui.Insets.xy(16.0, 7.0)
+                        })
+                        v.row("pl_more", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, justify: .Center, pad: ui.Insets.xy(0.0, 12.0) }) { mut v =>
+                            mark_pointer(mut v, mut s)
+                            v.button_styled("pm_b", "Show 150 more (showing ${shown_pl} of ${detail.songs.len()})", more_st, Msg.PlaylistLoadMore)
+                            v.button_styled("pm_a", "Show all (${detail.songs.len()})", more_st, Msg.PlaylistShowAll)
+                        }
+                    }
+                }
+                v.spacer("end", .Fill, .Fixed { pt: 28.0 })
             }
-        }
-        for i in 0..detail.songs.len() {
-            song_row(mut v, "ps_${i}", s, p, detail.songs[i], .Some(i + 1))
         }
     }
 }
@@ -778,7 +1262,7 @@ priv fn settings_nav_pill(
 /// Lyrics (Providers, Smooth syllable fade, Translation, Font scale)
 /// Discord (Customizable Rich Presence + Live Preview Card + IPC connection badge!)
 /// Account & Storage.
-pub fn draw_settings_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette) {
+pub fn draw_settings_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPalette) {
     let page_w = effective_page_width(s)
     let use_motion = !s.settings.reduce_motion
     let card_st = v.style(ui.Style { bg: .Some(p.surface), border_w: 1.0, border: .Some(p.border), radius: 12.0, pad: ui.Insets.all(16.0) })
@@ -841,6 +1325,7 @@ pub fn draw_settings_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette
 
                                 v.col("c_flow", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
                                     v.text("h", "Playback & Queue Behavior", sub_h)
+                                    ui.kit.switch(mut v, "sw_tshuf", "True Shuffle (Uniform full-playlist shuffle — zero YouTube algorithm bias)", s.settings.true_shuffle, Msg.ToggleTrueShuffle, tok)
                                     ui.kit.switch(mut v, "sw_gap", "Gapless Playback (Pre-resolve next track 15s before end)", s.settings.gapless_playback, Msg.ToggleGaplessPlayback, tok)
                                     ui.kit.switch(mut v, "sw_rad", "Autoplay / Auto-Radio (Queue similar songs when finished)", s.settings.auto_radio, Msg.ToggleAutoRadio, tok)
                                     ui.kit.switch(mut v, "sw_sil", "Skip Silence (Automatically trim quiet intros/outros)", s.settings.skip_silence, Msg.ToggleSkipSilence, tok)
@@ -950,7 +1435,15 @@ pub fn draw_settings_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette
                             v.col("tab_ly", ui.Box { w: .Fill, h: .Hug, gap: 14.0, style: pane_st }) { mut v =>
                                 v.col("c_ly", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: card_st }) { mut v =>
                                     v.text("h", "Dynamic Synchronized Lyrics", sub_h)
-                                    v.text("d", "Provider priority: Local .ttml/.lrc -> Apple Music TTML -> BetterLyrics TTML -> LRCLIB Word-Sync -> Unison -> YouTube Music.", muted)
+                                    v.text("d", "Choose your preferred default lyrics channel (you can also switch channels live anytime in the Lyrics tab if a track matches the wrong song).", muted)
+                                    v.row("lp_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                                        maple_pill_chip(mut v, "sp0", "Auto (Best Match)", s.settings.lyrics_provider == .Auto, p, Msg.SetLyricsProvider { provider: .Auto })
+                                        maple_pill_chip(mut v, "sp1", "Apple TTML", s.settings.lyrics_provider == .AppleTtml, p, Msg.SetLyricsProvider { provider: .AppleTtml })
+                                        maple_pill_chip(mut v, "sp2", "BetterLyrics", s.settings.lyrics_provider == .BetterLyrics, p, Msg.SetLyricsProvider { provider: .BetterLyrics })
+                                        maple_pill_chip(mut v, "sp3", "LRCLIB", s.settings.lyrics_provider == .LrcLib, p, Msg.SetLyricsProvider { provider: .LrcLib })
+                                        maple_pill_chip(mut v, "sp4", "Unison", s.settings.lyrics_provider == .Unison, p, Msg.SetLyricsProvider { provider: .Unison })
+                                        maple_pill_chip(mut v, "sp5", "YouTube Music", s.settings.lyrics_provider == .YouTubeMusic, p, Msg.SetLyricsProvider { provider: .YouTubeMusic })
+                                    }
                                     ui.kit.switch(mut v, "sw_l", "Enable Synchronized Lyrics", s.settings.lyrics_enabled, Msg.ToggleLyricsEnabled, tok)
                                     ui.kit.switch(mut v, "sw_sf", "Smooth Syllable & Letter Ramp-Up Fade (Progressive enunciation glow)", s.settings.lyrics_syllable_fade, Msg.ToggleLyricsSyllableFade, tok)
                                     ui.kit.switch(mut v, "sw_at", "Auto-Translate Non-English Lyrics", s.settings.auto_translate_lyrics, Msg.ToggleAutoTranslateLyrics, tok)
@@ -1021,7 +1514,7 @@ pub fn draw_settings_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette
                                     v.text("ph", "LISTENING TO ${trunc_text(header_who, 34)}", dc_hdr)
                                     v.row("pr", ui.Box { w: .Fill, h: .Hug, gap: 14.0, align: .Center }) { mut v =>
                                         if s.settings.discord_show_art {
-                                            art_tile(mut v, "pa", s, prev_song.thumbnail_url, prev_song.title, 68.0, 8.0, false)
+                                            art_tile(mut v, "pa", mut s, prev_song.thumbnail_url, prev_song.title, 68.0, 8.0, false)
                                         }
                                         v.col("pm", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                                             v.text("pt", trunc_text(det_txt, 46), dc_t)
@@ -1045,9 +1538,9 @@ pub fn draw_settings_screen(mut v: ui.View<Msg>, s: AppState, p: MaterialPalette
                                     v.text("h", "Customize Status & Format", sub_h)
                                     v.text("d", "Status Header (what Discord shows after \"Listening to\" in the member list):", muted)
                                     v.row("dm", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                                        maple_pill_chip(mut v, "dm2", "YouTube Music (App)", s.settings.discord_display_mode == .AppName, p, Msg.SetDiscordDisplayMode { mode: .AppName })
                                         maple_pill_chip(mut v, "dm0", "Track Title", s.settings.discord_display_mode == .TrackName, p, Msg.SetDiscordDisplayMode { mode: .TrackName })
                                         maple_pill_chip(mut v, "dm1", "Artist Name", s.settings.discord_display_mode == .ArtistName, p, Msg.SetDiscordDisplayMode { mode: .ArtistName })
-                                        maple_pill_chip(mut v, "dm2", "App Name", s.settings.discord_display_mode == .AppName, p, Msg.SetDiscordDisplayMode { mode: .AppName })
                                     }
 
                                     v.text("vars", "Available template variables:  {title}   {artist}   {album}   {source}", muted)

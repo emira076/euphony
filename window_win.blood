@@ -8,6 +8,15 @@ shareable extern service WindowNative {
     fn is_maximized() -> i32 = "it_win_is_maximized"
     fn close() = "it_win_close"
     fn poll_nav() -> i32 = "it_win_poll_nav"
+    fn take_rclick() -> i32 = "it_win_take_rclick"
+    fn rclick_x() -> f32 = "it_win_rclick_x"
+    fn rclick_y() -> f32 = "it_win_rclick_y"
+    fn mouse_x() -> f32 = "it_win_mouse_x"
+    fn mouse_y() -> f32 = "it_win_mouse_y"
+    fn mouse_down() -> i32 = "it_win_mouse_down"
+    fn set_pointer_cursor(hand: i32) = "it_win_set_pointer_cursor"
+    fn copy_text(text: [u8]) -> i32 = "it_win_copy_text"
+    fn trim_memory() = "it_win_trim_memory"
 }
 
 pub fn win_apply_frameless() -> bool needs { WindowNative } {
@@ -38,4 +47,32 @@ pub fn win_close() needs { WindowNative } {
 /// Returns `-1` for Back, `1` for Forward, `0` if none pending.
 pub fn win_poll_nav() -> i32 needs { WindowNative } {
     WindowNative.poll_nav()
+}
+
+pub fn win_take_rclick() -> bool needs { WindowNative } {
+    WindowNative.take_rclick() != 0i32
+}
+
+pub fn win_rclick_pos() -> (f32, f32) needs { WindowNative } {
+    (WindowNative.rclick_x(), WindowNative.rclick_y())
+}
+
+pub fn win_mouse_pos() -> (f32, f32) needs { WindowNative } {
+    (WindowNative.mouse_x(), WindowNative.mouse_y())
+}
+
+pub fn win_mouse_down() -> bool needs { WindowNative } {
+    WindowNative.mouse_down() != 0i32
+}
+
+pub fn win_set_pointer_cursor(hand: bool) needs { WindowNative } {
+    WindowNative.set_pointer_cursor(if hand { 1i32 } else { 0i32 })
+}
+
+pub fn win_copy_text(text: str) -> bool needs { WindowNative } {
+    WindowNative.copy_text(std.bytes.of_str(text).view_of()) != 0i32
+}
+
+pub fn win_trim_memory() needs { WindowNative } {
+    WindowNative.trim_memory()
 }

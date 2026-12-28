@@ -10,8 +10,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 blood test
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "[2/3] Building optimized release executable (euphony.exe)..." -ForegroundColor Cyan
-blood build --release --opt 3 --lto thin innertune.main -o euphony.exe
+Write-Host "[2/3] Building size-optimized release executable (euphony.exe)..." -ForegroundColor Cyan
+blood build --release --opt z --lto full innertune.main -o euphony.exe
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "[3/3] Converting to standalone Windows GUI app (removing CMD console)..." -ForegroundColor Cyan
@@ -23,8 +23,8 @@ if (-not (Test-Path $editbin)) {
 if (Test-Path $editbin) {
     & $editbin /NOLOGO /SUBSYSTEM:WINDOWS euphony.exe
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    Copy-Item -Force "euphony.exe" "innertune.exe" -ErrorAction SilentlyContinue
-    Write-Host "Done! Standalone GUI binary ready at: $PSScriptRoot\euphony.exe" -ForegroundColor Green
+    $szMB = [math]::Round((Get-Item "euphony.exe").Length / 1MB, 2)
+    Write-Host "Done! Standalone GUI binary ready at: $PSScriptRoot\euphony.exe ($szMB MB)" -ForegroundColor Green
 } else {
     Write-Warning "editbin.exe not found; binary remains console subsystem."
 }

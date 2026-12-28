@@ -1,6 +1,6 @@
 Package {
     name: "innertune"
-    version: "0.1.0"
+    version: "1.0.0"
     entry: "innertune.main"
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
@@ -23,7 +23,7 @@ Package {
         symbols: ["it_audio_*", "it_discord_*", "it_win_*"]
         windows: Link {
             c_sources: ["native/audio_win.c", "native/discord_win.c", "native/window_win.c"]
-            c_flags: ["-std=c11", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
+            c_flags: ["-std=c11", "-Os", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
             libs: ["winmm", "kernel32", "user32", "dwmapi"]
         }
     } }

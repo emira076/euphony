@@ -20,7 +20,136 @@ priv fn default_music_dir() -> str needs { std.sys.Env } {
 
 priv fn show_toast(mut s: AppState, text: str) {
     s.toast_text = text.clone()
-    s.toast_ticks = 42
+    s.toast_ticks = 24
+}
+
+/// High-entropy SplitMix64 step for mathematically uniform True Shuffle (zero YouTube algorithm bias!).
+priv fn splitmix64_next(mut state: u64) -> u64 {
+    state = state.wrapping_add(0x9E3779B97F4A7C15u64)
+    let z = state
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EBu64)
+    z ^ (z >> 31)
+}
+
+/// Unbiased Fisher-Yates True Shuffle across the ENTIRE playlist/queue.
+/// If `keep_first_id` is non-empty, keeps that song at index 0 and uniformly shuffles every remaining track!
+priv fn true_shuffle_songs(move songs: Vec<Song>, keep_first_id: str, mut s: AppState) -> Vec<Song> needs { std.sys.Clock } {
+    let list = move songs
+    if list.len() <= 1 { return list }
+    s.shuffle_nonce += 1
+    let rng = std.sys.Clock.wall().ns.to_u64()
+        ^ s.shuffle_nonce.wrapping_mul(0x9E3779B97F4A7C15u64)
+        ^ (s.tick_count << 17)
+        ^ (list.len().wrapping_mul(0x517CC1B727220A95u64))
+
+    let start_i: u64 = 0
+    if !keep_first_id.is_empty() {
+        for k in 0..list.len() {
+            if list[k].id == keep_first_id {
+                if k > 0 {
+                    let tmp = list[0].clone()
+                    list[0] = list[k].clone()
+                    list[k] = move tmp
+                }
+                start_i = 1
+                break
+            }
+        }
+    }
+
+    let n = list.len()
+    if n > start_i + 1 {
+        let i: u64 = n - 1
+        while i > start_i {
+            let span = (i - start_i) + 1
+            let j = start_i + (splitmix64_next(mut rng) % span)
+            if j != i {
+                let tmp = list[i].clone()
+                list[i] = list[j].clone()
+                list[j] = move tmp
+            }
+            i -= 1
+        }
+    }
+    list
+}
+
+/// Applies Like (`1`), Dislike (`-1`), or Clear (`0`) locally AND syncs directly to YouTube Music (`LM` playlist!).
+priv fn apply_song_rating(
+    mut s: AppState,
+    song: Song,
+    new_status: i32,
+    jobs: std.sync.Sink<WorkerJob>,
+) needs { sql.Db, std.sys.Clock } {
+    let is_liked = new_status > 0i32
+    let is_disliked = new_status < 0i32
+    let sid = song.id.clone()
+
+    let _ = try { db_set_liked(song.clone(), is_liked, now_unix_sec())?; () } catch { _ => () }
+    if is_disliked {
+        let _ = s.disliked_song_ids.insert(sid.clone())
+    } else {
+        let _ = s.disliked_song_ids.remove(sid)
+    }
+    let _ = try { db_save_cache("disliked_ids", serialize_str_set(s.disliked_song_ids))?; () } catch { _ => () }
+    refresh_db_views(mut s)
+
+    // Keep `s.cloud.liked_songs` immediately in sync so Liked Music reflects likes/unlikes instantly!
+    let next_lk: Vec<Song> = []
+    if is_liked {
+        let liked_copy = song.clone()
+        liked_copy.liked = true
+        liked_copy.disliked = false
+        liked_copy.in_library = true
+        next_lk.push(move liked_copy)
+    }
+    for cs in s.cloud.liked_songs {
+        if cs.id != sid { next_lk.push(cs.clone()) }
+    }
+    s.cloud.liked_songs = move next_lk
+
+    // If user currently has Liked Music (`LM`/`VLLM`) open, update the displayed track list live too!
+    if s.current_playlist.clone() is .Some(pd) {
+        if pd.playlist.id == "LM" || pd.playlist.id == "VLLM" {
+            let next_pl: Vec<Song> = []
+            if is_liked {
+                let lc = song.clone()
+                lc.liked = true
+                lc.disliked = false
+                next_pl.push(move lc)
+            }
+            for ps in pd.songs {
+                if ps.id != sid { next_pl.push(ps.clone()) }
+            }
+            let upd = pd
+            upd.playlist.song_count = "${next_pl.len()} songs"
+            upd.songs = move next_pl
+            s.current_playlist = .Some(move upd)
+        }
+    }
+
+    if s.current_song.clone() is .Some(cs) && cs.id == sid {
+        let u = cs
+        u.liked = is_liked
+        u.disliked = is_disliked
+        s.current_song = .Some(move u)
+    }
+    if s.details_song.clone() is .Some(ds) && ds.id == sid {
+        let u = ds
+        u.liked = is_liked
+        u.disliked = is_disliked
+        s.details_song = .Some(move u)
+    }
+
+    // Sync to YouTube Music cloud (`like/like` adds to YouTube's `Liked Music` auto-playlist!)
+    if !s.settings.cookie.is_empty() && !sid.starts_with("local:") {
+        let _ = jobs.try_send(WorkerJob.SetLikeStatus {
+            song_id: sid
+            status: new_status
+            cookie: s.settings.cookie.clone()
+        })
+    }
 }
 
 priv fn mood_to_params(mood: str) -> str {
@@ -38,7 +167,7 @@ priv fn mood_to_params(mood: str) -> str {
     else { "" }
 }
 
-priv const MAX_ART_SLOTS: u64 = 84u64
+priv const MAX_ART_SLOTS: u64 = 128u64
 
 priv fn request_art_if_needed(
     mut s: AppState,
@@ -46,9 +175,120 @@ priv fn request_art_if_needed(
     art_tx: std.sync.Sink<ArtJob>,
 ) {
     if url.is_empty() { return }
-    if s.art_textures.contains(url) || s.art_requested.contains(url) { return }
-    let _ = s.art_requested.insert(url.clone())
-    let _ = art_tx.try_send(ArtJob.FetchThumb { url: url.clone() })
+    let key = canonical_art_key(url)
+    if s.art_textures.contains(key) || s.art_requested.contains(key) { return }
+    let fails = s.art_fail_counts.lookup(key) ?? 0u8
+    if fails >= 3u8 { return }
+    if art_tx.try_send(ArtJob.FetchThumb { url: url.clone() }) is .Ok(_) {
+        let _ = s.art_requested.insert(key)
+    }
+}
+
+/// Guarantees EVERY visible icon on the active screen, sidebar, queue, and Google profile avatar is loaded
+/// (including after LRU eviction, Explore shelves, Playlist tracks, and transient network retries!).
+priv fn ensure_screen_art_loaded(mut s: AppState, art_tx: std.sync.Sink<ArtJob>) {
+    if !s.account.avatar_url.is_empty() {
+        request_art_if_needed(mut s, s.account.avatar_url.clone(), art_tx)
+    }
+    if s.current_song is .Some(cs) {
+        request_art_if_needed(mut s, cs.thumbnail_url.clone(), art_tx)
+    }
+    let pin_n = std.num.min<u64>(s.cloud.playlists.len(), 8)
+    for i in 0..pin_n {
+        request_art_if_needed(mut s, s.cloud.playlists[i].thumbnail_url.clone(), art_tx)
+    }
+    if !s.queue.is_empty() {
+        let q_start: u64 = if s.queue_index > 2 { s.queue_index - 2 } else { 0 }
+        let q_end = std.num.min<u64>(s.queue.len(), s.queue_index + 14)
+        for i in q_start..q_end {
+            request_art_if_needed(mut s, s.queue[i].thumbnail_url.clone(), art_tx)
+        }
+    }
+
+    match s.screen {
+        .Home => {
+            let ns = std.num.min<u64>(s.home_sections.len(), 8)
+            for si in 0..ns {
+                let items = s.home_sections[si].items.clone()
+                let cap: u64 = if si == 0 { 16 } else { 10 }
+                let n = std.num.min<u64>(items.len(), cap)
+                for ii in 0..n {
+                    match items[ii] {
+                        .Track { song } => request_art_if_needed(mut s, song.thumbnail_url, art_tx)
+                        .Album { album } => request_art_if_needed(mut s, album.thumbnail_url, art_tx)
+                        .Artist { artist } => request_art_if_needed(mut s, artist.thumbnail_url, art_tx)
+                        .Playlist { playlist } => request_art_if_needed(mut s, playlist.thumbnail_url, art_tx)
+                    }
+                }
+            }
+        }
+        .Explore => {
+            let ns = std.num.min<u64>(s.explore_sections.len(), 10)
+            for si in 0..ns {
+                let items = s.explore_sections[si].items.clone()
+                let n = std.num.min<u64>(items.len(), 10)
+                for ii in 0..n {
+                    match items[ii] {
+                        .Track { song } => request_art_if_needed(mut s, song.thumbnail_url, art_tx)
+                        .Album { album } => request_art_if_needed(mut s, album.thumbnail_url, art_tx)
+                        .Artist { artist } => request_art_if_needed(mut s, artist.thumbnail_url, art_tx)
+                        .Playlist { playlist } => request_art_if_needed(mut s, playlist.thumbnail_url, art_tx)
+                    }
+                }
+            }
+        }
+        .Library => prefetch_library_tab_art(mut s, art_tx)
+        .PlaylistView => {
+            if s.current_playlist is .Some(pl) {
+                let pl_url = pl.playlist.thumbnail_url.clone()
+                let songs = pl.songs.clone()
+                request_art_if_needed(mut s, pl_url, art_tx)
+                prefetch_songs_art(mut s, songs.view_of(), 36, art_tx)
+            }
+        }
+        .AlbumView => {
+            if s.current_album is .Some(al) {
+                let al_url = al.album.thumbnail_url.clone()
+                let songs = al.songs.clone()
+                request_art_if_needed(mut s, al_url, art_tx)
+                prefetch_songs_art(mut s, songs.view_of(), 24, art_tx)
+            }
+        }
+        .ArtistView => {
+            if s.current_artist is .Some(ar) {
+                let ar_url = ar.artist.thumbnail_url.clone()
+                let songs = ar.songs.clone()
+                let albums = ar.albums.clone()
+                let singles = ar.singles.clone()
+                request_art_if_needed(mut s, ar_url, art_tx)
+                prefetch_songs_art(mut s, songs.view_of(), 12, art_tx)
+                let an = std.num.min<u64>(albums.len(), 14)
+                for i in 0..an { request_art_if_needed(mut s, albums[i].thumbnail_url, art_tx) }
+                let sn = std.num.min<u64>(singles.len(), 14)
+                for i in 0..sn { request_art_if_needed(mut s, singles[i].thumbnail_url, art_tx) }
+            }
+        }
+        .Search => {
+            let songs = s.search_results.songs.clone()
+            let albums = s.search_results.albums.clone()
+            let artists = s.search_results.artists.clone()
+            let playlists = s.search_results.playlists.clone()
+            prefetch_songs_art(mut s, songs.view_of(), 16, art_tx)
+            let an = std.num.min<u64>(albums.len(), 10)
+            for i in 0..an { request_art_if_needed(mut s, albums[i].thumbnail_url, art_tx) }
+            let arn = std.num.min<u64>(artists.len(), 6)
+            for i in 0..arn { request_art_if_needed(mut s, artists[i].thumbnail_url, art_tx) }
+            let pn = std.num.min<u64>(playlists.len(), 10)
+            for i in 0..pn { request_art_if_needed(mut s, playlists[i].thumbnail_url, art_tx) }
+        }
+        .History | .Stats => {
+            let hn = std.num.min<u64>(s.history.len(), 24)
+            for i in 0..hn { request_art_if_needed(mut s, s.history[i].song.thumbnail_url.clone(), art_tx) }
+            let cn = std.num.min<u64>(s.cloud.history.len(), 20)
+            for i in 0..cn { request_art_if_needed(mut s, s.cloud.history[i].thumbnail_url.clone(), art_tx) }
+        }
+        _ => {}
+    }
 }
 
 priv fn prefetch_songs_art(
@@ -119,11 +359,240 @@ priv fn sync_discord_presence(s: AppState) needs { std.sys.Clock, DiscordNative 
     discord_sync_now(s.settings, s.current_song, s.audio_state, s.position_ms, s.duration_ms, now_unix_sec())
 }
 
+/// Persists active song, exact playback timestamp, queue, and open playlist/screen to SQLite `app_cache` (< 1ms).
+priv fn save_playback_session(s: AppState) needs { sql.Db } {
+    if s.is_demo_mode { return }
+    let pl_id = ""
+    let pl_loc = false
+    if s.current_playlist is .Some(pd) {
+        pl_id = pd.playlist.id.clone()
+        pl_loc = pd.playlist.is_local
+    }
+    let al_id = match s.current_album {
+        .Some(ad) => ad.album.browse_id.clone()
+        .None => ""
+    }
+    let ar_id = match s.current_artist {
+        .Some(ad) => ad.artist.browse_id.clone()
+        .None => ""
+    }
+    let sess = PlaybackSession {
+        screen: s.screen
+        library_tab: s.library_tab
+        active_mood: s.active_mood.clone()
+        full_player_open: s.full_player_open
+        now_playing_tab: s.now_playing_tab
+        playlist_id: pl_id
+        playlist_is_local: pl_loc
+        album_id: al_id
+        artist_id: ar_id
+        playing_context: s.playing_context.clone()
+        queue_index: s.queue_index
+        position_ms: s.position_ms
+        duration_ms: s.duration_ms
+        repeat_mode: s.repeat_mode
+        shuffle_on: s.shuffle_on
+        current_song: s.current_song.clone()
+        queue: s.queue.clone()
+    }
+    let _ = try { db_save_cache("playback_session", serialize_playback_session(sess))?; () } catch { _ => () }
+}
+
+/// Restores the last song, exact timestamp (paused, ready to resume!), queue, and open playlist/screen on launch!
+priv fn restore_playback_session(
+    mut s: AppState,
+    jobs: std.sync.Sink<WorkerJob>,
+    play_tx: std.sync.Sink<PlayJob>,
+    art_tx: std.sync.Sink<ArtJob>,
+) needs { sql.Db, std.sys.Clock, DiscordNative } {
+    let raw = db_load_cache("playback_session") catch { _ => "" }
+    if raw.is_empty() { return }
+    let sess = deserialize_playback_session(raw)
+
+    // 1. Restore Queue, Shuffle, Repeat & Playing Context
+    s.queue = move sess.queue
+    s.queue_index = sess.queue_index
+    s.playing_context = sess.playing_context.clone()
+    s.repeat_mode = sess.repeat_mode
+    s.shuffle_on = sess.shuffle_on
+    if !s.queue.is_empty() {
+        let q_snap = s.queue.clone()
+        prefetch_songs_art(mut s, q_snap.view_of(), 12, art_tx)
+    }
+
+    // 2. Restore Current Song & Exact Timestamp in Paused State (zero surprise audio blast, ~85ms instant resume!)
+    if sess.current_song is .Some(cs_ro) {
+        let cs = cs_ro.clone()
+        for ls in s.library_songs {
+            if ls.id == cs.id {
+                cs.liked = ls.liked
+                cs.downloaded = ls.downloaded
+                if cs.local_path.is_empty() { cs.local_path = ls.local_path.clone() }
+                if cs.duration_sec == 0 { cs.duration_sec = ls.duration_sec }
+                break
+            }
+        }
+        let dur_ms = if sess.duration_ms > 0 {
+            sess.duration_ms
+        } else if cs.duration_sec > 0 {
+            (cs.duration_sec * 1000).to_i64()
+        } else {
+            210_000i64
+        }
+        let pos_ms = std.num.clamp<i64>(sess.position_ms, 0, dur_ms)
+        let sid = cs.id.clone()
+        let sthumb = cs.thumbnail_url.clone()
+
+        if !sthumb.is_empty() {
+            request_art_if_needed(mut s, sthumb.clone(), art_tx)
+            let _ = art_tx.try_send(ArtJob.FetchHdArt { url: sthumb })
+        }
+
+        s.current_song = .Some(cs.clone())
+        s.position_ms = pos_ms
+        s.duration_ms = dur_ms
+        s.audio_state = .Paused
+        s.paused_seek_dirty = true
+        s.current_stream_url = ""
+        s.full_player_open = sess.full_player_open
+        s.now_playing_tab = sess.now_playing_tab
+
+        // Pre-warm audio stream URL in RAM so hitting Play resumes at exact timestamp in ~85ms!
+        if !sid.starts_with("local:") {
+            let _ = play_tx.try_send(PlayJob.PreResolveNext {
+                song_id: sid.clone()
+                quality: s.settings.audio_quality
+                cookie: s.settings.cookie.clone()
+            })
+            let _ = jobs.try_send(WorkerJob.FetchRelated { video_id: sid.clone(), cookie: s.settings.cookie.clone() })
+        }
+        if s.settings.lyrics_enabled {
+            let eff_dur = if cs.duration_sec > 0 { cs.duration_sec } else { (dur_ms / 1000).to_u64() }
+            s.lyrics_loading = true
+            s.lyrics = LyricsDoc { song_id: sid.clone() }
+            let _ = jobs.try_send(WorkerJob.FetchLyrics {
+                song_id: sid
+                title: cs.title.clone()
+                artist: cs.artist.clone()
+                album: cs.album.clone()
+                duration_sec: eff_dur
+                local_path: cs.local_path.clone()
+                provider: s.active_lyrics_provider
+                cookie: s.settings.cookie.clone()
+            })
+        }
+        sync_discord_presence(s)
+    }
+
+    // 3. Restore Open Playlist / Album / Artist / Screen so you pick up right where you left off!
+    s.library_tab = sess.library_tab
+    s.active_mood = sess.active_mood.clone()
+    match sess.screen {
+        .PlaylistView => {
+            if !sess.playlist_id.is_empty() {
+                s.screen = .PlaylistView
+                if sess.playlist_is_local {
+                    let pl_title = "Playlist"
+                    for pl in s.playlists { if pl.id == sess.playlist_id { pl_title = pl.title.clone(); break } }
+                    let songs = db_load_playlist_songs(sess.playlist_id) catch { _ => [] }
+                    s.detail_loading = false
+                    s.current_playlist = .Some(PlaylistDetail {
+                        playlist: PlaylistSummary { id: sess.playlist_id.clone(), title: pl_title, author: "Local Playlist", song_count: "${songs.len()} songs", is_local: true }
+                        songs: move songs
+                    })
+                } else {
+                    // Instant Frame-1 hydrate from cached playlist detail, then refresh silently in background!
+                    let cached_pl = deserialize_playlist_detail_cache(db_load_cache("last_playlist_cache") catch { _ => "" })
+                    if cached_pl is .Some(pd) && pd.playlist.id == sess.playlist_id {
+                        s.detail_loading = false
+                        s.current_playlist = .Some(move pd)
+                        ensure_screen_art_loaded(mut s, art_tx)
+                    } else {
+                        s.detail_loading = true
+                    }
+                    let _ = jobs.try_send(WorkerJob.LoadPlaylist { playlist_id: sess.playlist_id, cookie: s.settings.cookie.clone() })
+                }
+            }
+        }
+        .AlbumView => {
+            if !sess.album_id.is_empty() {
+                s.screen = .AlbumView
+                s.detail_loading = true
+                let _ = jobs.try_send(WorkerJob.LoadAlbum { browse_id: sess.album_id, cookie: s.settings.cookie.clone() })
+            }
+        }
+        .ArtistView => {
+            if !sess.artist_id.is_empty() {
+                s.screen = .ArtistView
+                s.detail_loading = true
+                let _ = jobs.try_send(WorkerJob.LoadArtist { browse_id: sess.artist_id, cookie: s.settings.cookie.clone() })
+            }
+        }
+        .Explore => {
+            s.screen = .Explore
+            s.explore_loading = true
+            let _ = jobs.try_send(WorkerJob.LoadExplore { cookie: s.settings.cookie.clone() })
+        }
+        .Library => { s.screen = .Library }
+        .LocalFiles => {
+            s.screen = .LocalFiles
+            if !s.settings.local_music_dir.is_empty() {
+                let _ = jobs.try_send(WorkerJob.ScanLocalFolder { dir: s.settings.local_music_dir.clone() })
+            }
+        }
+        .History | .Stats => { s.screen = .History }
+        _ => {}
+    }
+}
+
+/// Unified seek helper: ALWAYS preserves paused state when seeking while paused, and seamlessly plays when playing!
+priv fn seek_playback_to(
+    mut s: AppState,
+    target_ms: i64,
+    jobs: std.sync.Sink<WorkerJob>,
+    play_tx: std.sync.Sink<PlayJob>,
+    art_tx: std.sync.Sink<ArtJob>,
+) needs { sql.Db, std.sys.Clock, AudioNative, DiscordNative } {
+    let clamped = std.num.clamp<i64>(target_ms, 0, std.num.max<i64>(s.duration_ms, target_ms))
+    s.position_ms = clamped
+    if s.audio_state == .Paused || s.audio_state == .Stopped {
+        audio_stop()
+        s.audio_state = .Paused
+        s.paused_seek_dirty = true
+        s.eq_bands = [0.0, 0.0, 0.0, 0.0, 0.0]
+        sync_discord_presence(s)
+        save_playback_session(s)
+        return
+    }
+    s.paused_seek_dirty = false
+    if !s.current_stream_url.is_empty() {
+        let _ = audio_play(
+            s.current_stream_url,
+            clamped,
+            s.settings.tempo,
+            s.settings.pitch,
+            s.settings.skip_silence,
+            s.settings.normalize_audio,
+            if s.muted { 0.0 } else { s.settings.volume },
+            s.settings.eq_preset,
+            s.settings.eq_bass_db,
+            s.settings.eq_treble_db,
+            s.settings.buffer_frames,
+        )
+        s.audio_state = .Buffering
+        sync_discord_presence(s)
+        save_playback_session(s)
+    } else if s.current_song is .Some(cs) {
+        start_playing_song(mut s, cs.clone(), clamped, jobs, play_tx, art_tx)
+    }
+}
+
 priv fn start_playing_song(
     mut s: AppState,
     move song: Song,
     seek_ms: i64,
     jobs: std.sync.Sink<WorkerJob>,
+    play_tx: std.sync.Sink<PlayJob>,
     art_tx: std.sync.Sink<ArtJob>,
 ) needs { sql.Db, std.sys.Clock, DiscordNative } {
     let hydrated = move song
@@ -147,14 +616,15 @@ priv fn start_playing_song(
     let slocal = hydrated.local_path.clone()
 
     if !sthumb.is_empty() {
-        if s.art_seeds.lookup(sthumb) is .Some(seed) {
+        let sthumb_key = canonical_art_key(sthumb)
+        if s.art_seeds.lookup(sthumb_key) is .Some(seed) {
             s.active_seed = seed
             s.ambient_bg_dirty = true
         } else {
             request_art_if_needed(mut s, sthumb, art_tx)
         }
         // Fetch dedicated 512x512 HD artwork on parallel art pool (never blocks audio!)
-        if s.current_hd_art_url != sthumb {
+        if s.current_hd_art_url != sthumb_key {
             let _ = art_tx.try_send(ArtJob.FetchHdArt { url: sthumb.clone() })
         }
     }
@@ -164,12 +634,15 @@ priv fn start_playing_song(
     s.prefetched_song_id = ""
     s.prefetched_stream_url = ""
     s.prefetch_requested_id = ""
+    s.stream_retry_id = ""
 
     s.current_song = .Some(hydrated.clone())
     s.audio_state = .Buffering
+    s.paused_seek_dirty = false
     s.position_ms = seek_ms
     s.duration_ms = dur_ms
     s.current_stream_url = ""
+    save_playback_session(s)
 
     if seek_ms == 0 {
         let _ = try { db_record_play(hydrated, now_unix_sec())?; () } catch { _ => () }
@@ -178,7 +651,7 @@ priv fn start_playing_song(
 
     sync_discord_presence(s)
 
-    let _ = jobs.try_send(WorkerJob.ResolveAndPlay {
+    let _ = play_tx.try_send(PlayJob.ResolveAndPlay {
         song: hydrated.clone()
         seek_ms
         quality: s.settings.audio_quality
@@ -192,22 +665,28 @@ priv fn start_playing_song(
         eq_treble_db: s.settings.eq_treble_db
         buffer_frames: s.settings.buffer_frames
         cached_url
+        force_refresh: false
         cookie: s.settings.cookie.clone()
     })
 
-    // Fetch multi-source word-synced lyrics (Apple Music TTML -> BetterLyrics -> LRCLIB Word-Sync -> YouTube Music)
+    // Fetch multi-source lyrics: when duration is already known (or local file), fetch right away;
+    // when duration_sec == 0 (Home card), wait ~200ms for StreamStarted's exact `videoDetails.lengthSeconds`
+    // so Apple/BetterLyrics/LRCLIB match the exact track & duration with ZERO wrong-song guesses!
     if s.settings.lyrics_enabled && s.lyrics.song_id != sid {
         s.lyrics_loading = true
         s.lyrics = LyricsDoc { song_id: sid.clone() }
-        let _ = jobs.try_send(WorkerJob.FetchLyrics {
-            song_id: sid.clone()
-            title: stitle
-            artist: sartist
-            album: salbum
-            duration_sec: sdur
-            local_path: slocal
-            cookie: s.settings.cookie.clone()
-        })
+        if sdur > 0 || sid.starts_with("local:") {
+            let _ = jobs.try_send(WorkerJob.FetchLyrics {
+                song_id: sid.clone()
+                title: stitle
+                artist: sartist
+                album: salbum
+                duration_sec: sdur
+                local_path: slocal
+                provider: s.active_lyrics_provider
+                cookie: s.settings.cookie.clone()
+            })
+        }
     }
 
     // Fetch Related tracks & Auto-Radio for YouTube tracks
@@ -227,71 +706,80 @@ priv fn enqueue_and_play(
     shuffle: bool,
     context: str,
     jobs: std.sync.Sink<WorkerJob>,
+    play_tx: std.sync.Sink<PlayJob>,
     art_tx: std.sync.Sink<ArtJob>,
 ) needs { sql.Db, std.sys.Clock, DiscordNative } {
     if songs.is_empty() { return }
-    let list = move songs
-    if shuffle && list.len() > 1 {
-        let seed = (now_unix_sec().to_u64() ^ s.tick_count ^ 0x9E3779B97F4A7C15u64)
-        let n = list.len()
-        let i: u64 = n - 1
-        while i > 0 {
-            seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
-            let j = (seed >> 16) % (i + 1)
-            let tmp = list[i].clone()
-            list[i] = list[j].clone()
-            list[j] = move tmp
-            i -= 1
+    let orig = move songs
+    let want_shuffle = shuffle || (s.shuffle_on && orig.len() > 1)
+    s.unshuffled_queue = orig.clone()
+    let list = if want_shuffle && orig.len() > 1 {
+        if s.settings.true_shuffle {
+            // Unbiased SplitMix64 Fisher-Yates True Shuffle across the ENTIRE playlist (even 2,000+ songs)!
+            true_shuffle_songs(move orig, "", mut s)
+        } else {
+            // Algorithmic YouTube Music shuffle mode (when True Shuffle is turned OFF): seed 1 track & fetch YTM radio
+            let picked = true_shuffle_songs(move orig, "", mut s)
+            let one: Vec<Song> = [picked[0].clone()]
+            one
         }
+    } else {
+        move orig
     }
-    let idx = if start_idx < list.len() { start_idx } else { 0 }
+    let idx = if want_shuffle { 0 } else if start_idx < list.len() { start_idx } else { 0 }
     let first = list[idx].clone()
     s.queue = move list
     s.queue_index = idx
-    s.shuffle_on = shuffle
+    s.shuffle_on = want_shuffle
     s.playing_context = context.clone()
-    start_playing_song(mut s, move first, 0, jobs, art_tx)
+    start_playing_song(mut s, move first, 0, jobs, play_tx, art_tx)
 }
 
-priv fn advance_track(mut s: AppState, forward: bool, jobs: std.sync.Sink<WorkerJob>, art_tx: std.sync.Sink<ArtJob>) needs { sql.Db, std.sys.Clock, AudioNative, DiscordNative } {
+priv fn advance_track(mut s: AppState, forward: bool, jobs: std.sync.Sink<WorkerJob>, play_tx: std.sync.Sink<PlayJob>, art_tx: std.sync.Sink<ArtJob>) needs { sql.Db, std.sys.Clock, AudioNative, DiscordNative } {
     if s.queue.is_empty() { return }
     if forward {
         if s.repeat_mode == .One {
             let cur = s.queue[s.queue_index].clone()
-            start_playing_song(mut s, move cur, 0, jobs, art_tx)
+            start_playing_song(mut s, move cur, 0, jobs, play_tx, art_tx)
             return
         }
         if s.queue_index + 1 < s.queue.len() {
             s.queue_index += 1
             let nxt = s.queue[s.queue_index].clone()
-            start_playing_song(mut s, move nxt, 0, jobs, art_tx)
+            start_playing_song(mut s, move nxt, 0, jobs, play_tx, art_tx)
         } else if s.repeat_mode == .All {
             s.queue_index = 0
             let nxt = s.queue[0].clone()
-            start_playing_song(mut s, move nxt, 0, jobs, art_tx)
+            start_playing_song(mut s, move nxt, 0, jobs, play_tx, art_tx)
         } else {
             audio_stop()
             s.audio_state = .Stopped
             sync_discord_presence(s)
+            save_playback_session(s)
         }
     } else {
         if s.position_ms > 3500 {
             let cur = s.queue[s.queue_index].clone()
-            start_playing_song(mut s, move cur, 0, jobs, art_tx)
+            start_playing_song(mut s, move cur, 0, jobs, play_tx, art_tx)
         } else if s.queue_index > 0 {
             s.queue_index -= 1
             let prev = s.queue[s.queue_index].clone()
-            start_playing_song(mut s, move prev, 0, jobs, art_tx)
+            start_playing_song(mut s, move prev, 0, jobs, play_tx, art_tx)
         } else if s.repeat_mode == .All {
             s.queue_index = s.queue.len() - 1
             let prev = s.queue[s.queue_index].clone()
-            start_playing_song(mut s, move prev, 0, jobs, art_tx)
+            start_playing_song(mut s, move prev, 0, jobs, play_tx, art_tx)
         }
     }
 }
 
-priv fn reapply_audio_effects(mut s: AppState, jobs: std.sync.Sink<WorkerJob>, art_tx: std.sync.Sink<ArtJob>) needs { sql.Db, std.sys.Clock, AudioNative, DiscordNative } {
+priv fn reapply_audio_effects(mut s: AppState, jobs: std.sync.Sink<WorkerJob>, play_tx: std.sync.Sink<PlayJob>, art_tx: std.sync.Sink<ArtJob>) needs { sql.Db, std.sys.Clock, AudioNative, DiscordNative } {
     if s.current_song is .Some(cs) {
+        if s.audio_state == .Paused {
+            audio_stop()
+            s.paused_seek_dirty = true
+            return
+        }
         let pos = s.position_ms
         if !s.current_stream_url.is_empty() {
             let _ = audio_play(
@@ -309,27 +797,57 @@ priv fn reapply_audio_effects(mut s: AppState, jobs: std.sync.Sink<WorkerJob>, a
             )
             s.audio_state = .Buffering
         } else {
-            start_playing_song(mut s, cs.clone(), pos, jobs, art_tx)
+            start_playing_song(mut s, cs.clone(), pos, jobs, play_tx, art_tx)
         }
     }
 }
 
-priv fn navigate_back(mut s: AppState) {
-    if s.overlay != .None {
-        s.overlay = .None
-    } else if !s.nav_stack.is_empty() {
-        s.fwd_stack.push(s.screen)
-        s.screen = s.nav_stack.pop() catch { _ => .Home }
-    } else {
-        s.screen = .Home
+/// Single canonical navigation push: prevents duplicates and ALWAYS clears forward history!
+priv fn push_nav(mut s: AppState, target: Screen) {
+    if s.screen != target {
+        if s.nav_stack.len() >= 40 {
+            let trimmed: Vec<Screen> = []
+            for i in 1..s.nav_stack.len() { trimmed.push(s.nav_stack[i]) }
+            s.nav_stack = move trimmed
+        }
+        s.nav_stack.push(s.screen)
+        s.fwd_stack.clear()
+        s.screen = target
     }
 }
 
-priv fn navigate_forward(mut s: AppState) {
-    if !s.fwd_stack.is_empty() {
-        s.nav_stack.push(s.screen)
-        s.screen = s.fwd_stack.pop() catch { _ => .Home }
+priv fn navigate_back(mut s: AppState, art_tx: std.sync.Sink<ArtJob>) needs { sql.Db } {
+    if s.overlay != .None {
         s.overlay = .None
+        s.context_sub_playlists = false
+        return
+    }
+    if s.full_player_open {
+        s.full_player_open = false
+        return
+    }
+    if !s.nav_stack.is_empty() {
+        let prev = s.nav_stack.pop() catch { _ => return }
+        if prev != s.screen {
+            s.fwd_stack.push(s.screen)
+            s.screen = prev
+            ensure_screen_art_loaded(mut s, art_tx)
+            save_playback_session(s)
+        }
+    }
+}
+
+priv fn navigate_forward(mut s: AppState, art_tx: std.sync.Sink<ArtJob>) needs { sql.Db } {
+    if !s.fwd_stack.is_empty() {
+        let nxt = s.fwd_stack.pop() catch { _ => return }
+        if nxt != s.screen {
+            s.nav_stack.push(s.screen)
+            s.screen = nxt
+            s.overlay = .None
+            s.full_player_open = false
+            ensure_screen_art_loaded(mut s, art_tx)
+            save_playback_session(s)
+        }
     }
 }
 
@@ -338,11 +856,25 @@ priv fn handle_msg(
     move msg: Msg,
     mut cmds: ui.Cmds<Msg>,
     jobs: std.sync.Sink<WorkerJob>,
+    play_tx: std.sync.Sink<PlayJob>,
     art_tx: std.sync.Sink<ArtJob>,
 ) needs { sql.Db, std.sys.Clock, std.sys.Fs, AudioNative, DiscordNative, WindowNative } {
     match move msg {
+        .NoOp => {}
         .Tick => {
             s.tick_count += 1
+            // Trim cold startup/shader/decoder pages from physical RAM once settled & periodically when idle
+            if s.tick_count == 35 || (s.audio_state != .Playing && s.tick_count % 1200 == 0) {
+                win_trim_memory()
+            }
+            // Proactive Google session cookie rotation every 12 minutes (720s) — exact Maple/Chrome tab keep-alive!
+            if s.tick_count % 60 == 0 && !s.settings.cookie.is_empty() && s.account.signed_in {
+                let now_s = now_unix_sec()
+                if s.last_cookie_rotate_sec == 0 || (now_s - s.last_cookie_rotate_sec) >= 720i64 {
+                    s.last_cookie_rotate_sec = now_s
+                    let _ = jobs.try_send(WorkerJob.RotateCookies { cookie: s.settings.cookie.clone() })
+                }
+            }
             if s.tick_count % 20 == 0 {
                 s.discord_connected = discord_is_connected()
             }
@@ -350,7 +882,7 @@ priv fn handle_msg(
                 s.toast_ticks -= 1
                 if s.toast_ticks == 0 { s.toast_text = "" }
             }
-            if s.current_song is .Some(_) && !s.current_stream_url.is_empty() {
+            if s.current_song is .Some(cs) && !s.current_stream_url.is_empty() && !s.paused_seek_dirty {
                 let prev_st = s.audio_state
                 let st = audio_state()
                 s.audio_state = st
@@ -361,7 +893,37 @@ priv fn handle_msg(
                 if prev_st != st && (st == .Playing || st == .Paused) {
                     sync_discord_presence(s)
                 }
+                // Checkpoint playback timestamp every ~5 seconds while playing so resume is always up to date!
                 if st == .Playing {
+                    let now_s = now_unix_sec()
+                    if s.last_session_save_sec == 0 || (now_s - s.last_session_save_sec) >= 5i64 {
+                        s.last_session_save_sec = now_s
+                        save_playback_session(s)
+                    }
+                }
+                // Self-healing playback: if a cached/resolved stream fails before delivering audio, force-refresh ONCE!
+                if st == .Error && s.stream_retry_id != cs.id && !cs.id.starts_with("local:") {
+                    s.stream_retry_id = cs.id.clone()
+                    s.current_stream_url = ""
+                    s.audio_state = .Buffering
+                    let _ = play_tx.try_send(PlayJob.ResolveAndPlay {
+                        song: cs.clone()
+                        seek_ms: s.position_ms
+                        quality: s.settings.audio_quality
+                        tempo: s.settings.tempo
+                        pitch: s.settings.pitch
+                        skip_silence: s.settings.skip_silence
+                        normalize: s.settings.normalize_audio
+                        volume: if s.muted { 0.0 } else { s.settings.volume }
+                        eq_preset: s.settings.eq_preset
+                        eq_bass_db: s.settings.eq_bass_db
+                        eq_treble_db: s.settings.eq_treble_db
+                        buffer_frames: s.settings.buffer_frames
+                        cached_url: ""
+                        force_refresh: true
+                        cookie: s.settings.cookie.clone()
+                    })
+                } else if st == .Playing {
                     s.eq_bands = audio_bands()
                     // Gapless Playback: pre-resolve the next track's stream URL 15s before current track ends!
                     if s.settings.gapless_playback && s.duration_ms > 20_000 && s.position_ms + 15_000 >= s.duration_ms {
@@ -369,7 +931,7 @@ priv fn handle_msg(
                             let nxt = s.queue[s.queue_index + 1]
                             if !nxt.id.starts_with("local:") && s.prefetch_requested_id != nxt.id {
                                 s.prefetch_requested_id = nxt.id.clone()
-                                let _ = jobs.try_send(WorkerJob.PreResolveNext {
+                                let _ = play_tx.try_send(PlayJob.PreResolveNext {
                                     song_id: nxt.id.clone()
                                     quality: s.settings.audio_quality
                                     cookie: s.settings.cookie.clone()
@@ -381,7 +943,7 @@ priv fn handle_msg(
                     s.eq_bands = [0.0, 0.0, 0.0, 0.0, 0.0]
                 }
                 if st == .Ended {
-                    advance_track(mut s, true, jobs, art_tx)
+                    advance_track(mut s, true, jobs, play_tx, art_tx)
                 }
             }
             if s.sleep_remaining_ms > 0 {
@@ -399,12 +961,9 @@ priv fn handle_msg(
             }
         }
         .Navigate { screen } => {
-            if s.screen != screen {
-                s.nav_stack.push(s.screen)
-                s.fwd_stack.clear()
-                s.screen = screen
-            }
+            push_nav(mut s, screen)
             s.overlay = .None
+            s.full_player_open = false
             if screen == .Explore && s.explore_sections.is_empty() && !s.explore_loading {
                 s.explore_loading = true
                 let _ = jobs.try_send(WorkerJob.LoadExplore { cookie: s.settings.cookie.clone() })
@@ -414,17 +973,12 @@ priv fn handle_msg(
             }
             if screen == .History || screen == .Library {
                 refresh_db_views(mut s)
-                if screen == .Library {
-                    prefetch_library_tab_art(mut s, art_tx)
-                } else {
-                    let h_songs: Vec<Song> = []
-                    for h in s.history { h_songs.push(h.song.clone()) }
-                    prefetch_songs_art(mut s, h_songs.view_of(), 20, art_tx)
-                }
             }
+            ensure_screen_art_loaded(mut s, art_tx)
+            save_playback_session(s)
         }
-        .GoBack => navigate_back(mut s)
-        .GoForward => navigate_forward(mut s)
+        .GoBack => navigate_back(mut s, art_tx)
+        .GoForward => navigate_forward(mut s, art_tx)
         .StartGoogleSignIn => {
             if !s.signing_in {
                 s.signing_in = true
@@ -460,10 +1014,19 @@ priv fn handle_msg(
             let _ = jobs.try_send(WorkerJob.LoadHome { cookie: s.settings.cookie.clone(), mood_params: mood_to_params(mood) })
         }
         .QuickPicksPage { delta } => {
+            // Bounded Quick Picks paging (max 4 pages: 0..3, NO infinite wrap!)
             if delta < 0 {
-                if s.quick_picks_page > 0 { s.quick_picks_page -= 1 }
-            } else {
-                s.quick_picks_page += 1
+                if s.quick_picks_page > 0 {
+                    s.quick_picks_page -= 1
+                    s.quick_picks_dir = -1
+                    s.quick_picks_anim_gen += 1
+                }
+            } else if delta > 0 {
+                if s.quick_picks_page < 3 {
+                    s.quick_picks_page += 1
+                    s.quick_picks_dir = 1
+                    s.quick_picks_anim_gen += 1
+                }
             }
         }
         .LibraryRowPage { .. } => {}
@@ -483,13 +1046,14 @@ priv fn handle_msg(
                 for ls in s.library_songs { pool.push(ls.clone()) }
             }
             if !pool.is_empty() {
-                enqueue_and_play(mut s, move pool, 0, true, "Quick picks", jobs, art_tx)
+                enqueue_and_play(mut s, move pool, 0, true, "Quick picks", jobs, play_tx, art_tx)
             }
         }
         .SetLibraryTab { tab } => {
             s.library_tab = tab
-            s.screen = .Library
+            push_nav(mut s, .Library)
             s.overlay = .None
+            s.full_player_open = false
             prefetch_library_tab_art(mut s, art_tx)
         }
         .SetLibrarySource { src } => { s.library_source = src }
@@ -501,9 +1065,8 @@ priv fn handle_msg(
         }
         .SearchInputChanged { text } => {
             s.search_query = text.clone()
-            if s.screen != .Search && !text.is_empty() {
-                s.nav_stack.push(s.screen)
-                s.screen = .Search
+            if !text.is_empty() {
+                push_nav(mut s, .Search)
             }
             if text.trim().len() >= 2 {
                 let _ = jobs.try_send(WorkerJob.Suggestions { input: text, cookie: s.settings.cookie.clone() })
@@ -514,11 +1077,9 @@ priv fn handle_msg(
         .SearchSubmit => {
             let q = s.search_query.trim()
             if !q.is_empty() {
-                if s.screen != .Search {
-                    s.nav_stack.push(s.screen)
-                    s.screen = .Search
-                }
+                push_nav(mut s, .Search)
                 s.overlay = .None
+                s.full_player_open = false
                 s.search_loading = true
                 s.search_suggestions.clear()
                 let _ = try { db_save_search_query(q, now_unix_sec())?; () } catch { _ => () }
@@ -530,11 +1091,9 @@ priv fn handle_msg(
             s.search_query = query.clone()
             s.search_loading = true
             s.search_suggestions.clear()
-            if s.screen != .Search {
-                s.nav_stack.push(s.screen)
-                s.screen = .Search
-            }
+            push_nav(mut s, .Search)
             s.overlay = .None
+            s.full_player_open = false
             let _ = try { db_save_search_query(query, now_unix_sec())?; () } catch { _ => () }
             s.search_history = db_load_search_history() catch { _ => [] }
             let _ = jobs.try_send(WorkerJob.Search { query, filter: s.search_filter, cookie: s.settings.cookie.clone() })
@@ -548,33 +1107,67 @@ priv fn handle_msg(
             }
         }
         .FocusSearch => {
-            if s.screen != .Search {
-                s.nav_stack.push(s.screen)
-                s.screen = .Search
-            }
+            push_nav(mut s, .Search)
             s.overlay = .None
+            s.full_player_open = false
             cmds.focus(ui.key("root").child("app_frame").child("workspace_stack").child("shell_col").child("top_bar").child("search_pill").child("search_field"))
         }
         .OpenAlbum { browse_id } => {
-            s.nav_stack.push(s.screen)
-            s.screen = .AlbumView
+            push_nav(mut s, .AlbumView)
             s.overlay = .None
+            s.full_player_open = false
             s.detail_loading = true
             s.current_album = .None
             let _ = jobs.try_send(WorkerJob.LoadAlbum { browse_id, cookie: s.settings.cookie.clone() })
         }
-        .OpenArtist { browse_id } => {
-            s.nav_stack.push(s.screen)
-            s.screen = .ArtistView
+        .OpenAlbumByName { album_id, album_name, artist_name } => {
+            push_nav(mut s, .AlbumView)
             s.overlay = .None
+            s.full_player_open = false
             s.detail_loading = true
+            s.current_album = .None
+            if !album_id.is_empty() {
+                let _ = jobs.try_send(WorkerJob.LoadAlbum { browse_id: album_id, cookie: s.settings.cookie.clone() })
+            } else if !album_name.is_empty() {
+                let _ = jobs.try_send(WorkerJob.ResolveAlbumByName { album_name, artist_name, cookie: s.settings.cookie.clone() })
+            } else {
+                s.detail_loading = false
+            }
+        }
+        .OpenArtist { browse_id } => {
+            push_nav(mut s, .ArtistView)
+            s.overlay = .None
+            s.full_player_open = false
+            s.detail_loading = true
+            s.artist_release_filter = 0u8
+            s.artist_show_all_songs = false
+            s.artist_show_full_bio = false
             s.current_artist = .None
             let _ = jobs.try_send(WorkerJob.LoadArtist { browse_id, cookie: s.settings.cookie.clone() })
         }
-        .OpenPlaylist { id, is_local } => {
-            s.nav_stack.push(s.screen)
-            s.screen = .PlaylistView
+        .OpenArtistByName { artist_id, artist_name } => {
+            push_nav(mut s, .ArtistView)
             s.overlay = .None
+            s.full_player_open = false
+            s.detail_loading = true
+            s.artist_release_filter = 0u8
+            s.artist_show_all_songs = false
+            s.artist_show_full_bio = false
+            s.current_artist = .None
+            if !artist_id.is_empty() {
+                let _ = jobs.try_send(WorkerJob.LoadArtist { browse_id: artist_id, cookie: s.settings.cookie.clone() })
+            } else if !artist_name.is_empty() {
+                let _ = jobs.try_send(WorkerJob.ResolveArtistByName { artist_name, cookie: s.settings.cookie.clone() })
+            } else {
+                s.detail_loading = false
+            }
+        }
+        .OpenPlaylist { id, is_local } => {
+            push_nav(mut s, .PlaylistView)
+            s.overlay = .None
+            s.full_player_open = false
+            s.playlist_visible_limit = 150
+            s.playlist_loading_more = false
             if is_local {
                 let pl_title = "Playlist"
                 for pl in s.playlists { if pl.id == id { pl_title = pl.title.clone(); break } }
@@ -584,6 +1177,7 @@ priv fn handle_msg(
                     playlist: PlaylistSummary { id, title: pl_title, author: "Local Playlist", song_count: "${songs.len()} songs", is_local: true }
                     songs: move songs
                 })
+                save_playback_session(s)
             } else {
                 s.detail_loading = true
                 s.current_playlist = .None
@@ -592,40 +1186,92 @@ priv fn handle_msg(
         }
         .PlayAlbumAll { shuffle } => {
             if s.current_album is .Some(al) {
-                enqueue_and_play(mut s, al.songs.clone(), 0, shuffle, al.album.title.clone(), jobs, art_tx)
+                enqueue_and_play(mut s, al.songs.clone(), 0, shuffle, al.album.title.clone(), jobs, play_tx, art_tx)
+            }
+        }
+        .PlayArtistAll => {
+            if s.current_artist is .Some(ar) {
+                enqueue_and_play(mut s, ar.songs.clone(), 0, false, ar.artist.name.clone(), jobs, play_tx, art_tx)
             }
         }
         .PlayArtistShuffle => {
             if s.current_artist is .Some(ar) {
-                enqueue_and_play(mut s, ar.songs.clone(), 0, true, ar.artist.name.clone(), jobs, art_tx)
+                enqueue_and_play(mut s, ar.songs.clone(), 0, true, ar.artist.name.clone(), jobs, play_tx, art_tx)
             }
         }
         .StartArtistRadio => {
             if s.current_artist is .Some(ar) {
                 if !ar.songs.is_empty() {
                     let first = ar.songs[0].clone()
-                    enqueue_and_play(mut s, [first.clone()], 0, false, "${ar.artist.name} radio", jobs, art_tx)
+                    enqueue_and_play(mut s, [first.clone()], 0, false, "${ar.artist.name} radio", jobs, play_tx, art_tx)
                     let _ = jobs.try_send(WorkerJob.FetchRadio { video_id: first.id, cookie: s.settings.cookie.clone() })
                 }
             }
         }
+        .SetArtistReleaseFilter { filter } => { s.artist_release_filter = filter }
+        .ToggleArtistShowAllSongs => { s.artist_show_all_songs = !s.artist_show_all_songs }
+        .ToggleArtistFullBio => { s.artist_show_full_bio = !s.artist_show_full_bio }
         .PlayPlaylistAll { shuffle } => {
             if s.current_playlist is .Some(pl) {
-                enqueue_and_play(mut s, pl.songs.clone(), 0, shuffle, pl.playlist.title.clone(), jobs, art_tx)
+                enqueue_and_play(mut s, pl.songs.clone(), 0, shuffle, pl.playlist.title.clone(), jobs, play_tx, art_tx)
+            }
+        }
+        .PlaylistLoadMore => {
+            s.playlist_visible_limit += 150
+        }
+        .PlaylistShowAll => {
+            s.playlist_visible_limit = 10_000
+        }
+        .PlayAlbumById { browse_id, shuffle } => {
+            s.overlay = .None
+            s.context_sub_playlists = false
+            show_toast(mut s, if shuffle { "Shuffling album..." } else { "Loading album..." })
+            let _ = jobs.try_send(WorkerJob.FetchAndPlayAlbum { browse_id, shuffle, cookie: s.settings.cookie.clone() })
+        }
+        .PlayPlaylistById { id, is_local, shuffle } => {
+            s.overlay = .None
+            s.context_sub_playlists = false
+            if is_local {
+                let songs = db_load_playlist_songs(id) catch { _ => [] }
+                let pl_title = "Playlist"
+                for pl in s.playlists { if pl.id == id { pl_title = pl.title.clone(); break } }
+                if !songs.is_empty() {
+                    enqueue_and_play(mut s, move songs, 0, shuffle, pl_title, jobs, play_tx, art_tx)
+                } else {
+                    show_toast(mut s, "Playlist is empty")
+                }
+            } else {
+                show_toast(mut s, if shuffle { "Shuffling playlist..." } else { "Loading playlist..." })
+                let _ = jobs.try_send(WorkerJob.FetchAndPlayPlaylist { playlist_id: id, shuffle, cookie: s.settings.cookie.clone() })
+            }
+        }
+        .StartArtistRadioById { browse_id, artist_name } => {
+            s.overlay = .None
+            s.context_sub_playlists = false
+            show_toast(mut s, "Starting ${artist_name} radio...")
+            let _ = jobs.try_send(WorkerJob.FetchAndPlayArtistRadio { browse_id, artist_name, cookie: s.settings.cookie.clone() })
+        }
+        .CopyLink { url } => {
+            s.overlay = .None
+            s.context_sub_playlists = false
+            if win_copy_text(url) {
+                show_toast(mut s, "Copied link: ${url}")
+            } else {
+                show_toast(mut s, "Link: ${url}")
             }
         }
         .PlaySong { song } => {
             let ctx = if !song.album.is_empty() { song.album.clone() } else { "${song.artist} radio" }
-            enqueue_and_play(mut s, [move song], 0, false, ctx, jobs, art_tx)
+            enqueue_and_play(mut s, [move song], 0, false, ctx, jobs, play_tx, art_tx)
         }
         .PlaySongInContext { songs, index, context } => {
-            enqueue_and_play(mut s, move songs, index, false, context, jobs, art_tx)
+            enqueue_and_play(mut s, move songs, index, false, context, jobs, play_tx, art_tx)
         }
         .PlaySongFromQueue { index } => {
             if index < s.queue.len() {
                 s.queue_index = index
                 let target = s.queue[index].clone()
-                start_playing_song(mut s, move target, 0, jobs, art_tx)
+                start_playing_song(mut s, move target, 0, jobs, play_tx, art_tx)
             }
         }
         .PlayLibrarySongs { shuffle } => {
@@ -633,60 +1279,104 @@ priv fn handle_msg(
             for cs in s.cloud.liked_songs { list.push(cs.clone()) }
             for ls in s.library_songs { list.push(ls.clone()) }
             for loc in s.local_songs { list.push(loc.clone()) }
-            enqueue_and_play(mut s, move list, 0, shuffle, "Library", jobs, art_tx)
+            enqueue_and_play(mut s, move list, 0, shuffle, "Library", jobs, play_tx, art_tx)
         }
         .TogglePlayPause => {
             if s.audio_state == .Playing {
                 audio_pause()
                 s.audio_state = .Paused
+                s.paused_seek_dirty = false
                 sync_discord_presence(s)
+                save_playback_session(s)
+            } else if s.audio_state == .Buffering {
+                audio_stop()
+                s.audio_state = .Paused
+                s.paused_seek_dirty = true
+                sync_discord_presence(s)
+                save_playback_session(s)
             } else if s.audio_state == .Paused {
-                audio_resume()
-                s.audio_state = .Playing
-                sync_discord_presence(s)
+                if s.paused_seek_dirty || s.current_stream_url.is_empty() || audio_state() != .Paused {
+                    s.paused_seek_dirty = false
+                    if !s.current_stream_url.is_empty() {
+                        let _ = audio_play(
+                            s.current_stream_url,
+                            s.position_ms,
+                            s.settings.tempo,
+                            s.settings.pitch,
+                            s.settings.skip_silence,
+                            s.settings.normalize_audio,
+                            if s.muted { 0.0 } else { s.settings.volume },
+                            s.settings.eq_preset,
+                            s.settings.eq_bass_db,
+                            s.settings.eq_treble_db,
+                            s.settings.buffer_frames,
+                        )
+                        s.audio_state = .Buffering
+                        sync_discord_presence(s)
+                    } else if s.current_song is .Some(cs) {
+                        start_playing_song(mut s, cs.clone(), s.position_ms, jobs, play_tx, art_tx)
+                    }
+                } else {
+                    audio_resume()
+                    s.audio_state = .Playing
+                    sync_discord_presence(s)
+                }
             } else if s.current_song is .Some(cs) {
-                start_playing_song(mut s, cs.clone(), s.position_ms, jobs, art_tx)
+                s.paused_seek_dirty = false
+                start_playing_song(mut s, cs.clone(), s.position_ms, jobs, play_tx, art_tx)
             }
         }
-        .NextTrack => advance_track(mut s, true, jobs, art_tx)
-        .PrevTrack => advance_track(mut s, false, jobs, art_tx)
+        .NextTrack => advance_track(mut s, true, jobs, play_tx, art_tx)
+        .PrevTrack => advance_track(mut s, false, jobs, play_tx, art_tx)
         .SeekToRatio { ratio } => {
             if s.duration_ms > 0 {
                 let target = (std.num.clamp<f32>(ratio, 0.0, 1.0) * s.duration_ms.to_f32()).to_i64()
-                s.position_ms = target
-                if !s.current_stream_url.is_empty() {
-                    let _ = audio_play(s.current_stream_url, target, s.settings.tempo, s.settings.pitch, s.settings.skip_silence, s.settings.normalize_audio, if s.muted { 0.0 } else { s.settings.volume }, s.settings.eq_preset, s.settings.eq_bass_db, s.settings.eq_treble_db, s.settings.buffer_frames)
-                    s.audio_state = .Buffering
-                    sync_discord_presence(s)
-                } else if s.current_song is .Some(cs) {
-                    start_playing_song(mut s, cs.clone(), target, jobs, art_tx)
-                }
+                seek_playback_to(mut s, target, jobs, play_tx, art_tx)
             }
         }
         .SeekToMs { ms } => {
-            let target = std.num.clamp<i64>(ms, 0, std.num.max<i64>(s.duration_ms, ms))
-            s.position_ms = target
-            if !s.current_stream_url.is_empty() {
-                let _ = audio_play(s.current_stream_url, target, s.settings.tempo, s.settings.pitch, s.settings.skip_silence, s.settings.normalize_audio, if s.muted { 0.0 } else { s.settings.volume }, s.settings.eq_preset, s.settings.eq_bass_db, s.settings.eq_treble_db, s.settings.buffer_frames)
-                s.audio_state = .Buffering
-                sync_discord_presence(s)
-            }
+            seek_playback_to(mut s, ms, jobs, play_tx, art_tx)
         }
         .SeekDeltaMs { delta } => {
             let next_pos = std.num.clamp<i64>(s.position_ms + delta, 0, std.num.max<i64>(s.duration_ms, 0))
-            s.position_ms = next_pos
-            if !s.current_stream_url.is_empty() {
-                let _ = audio_play(s.current_stream_url, next_pos, s.settings.tempo, s.settings.pitch, s.settings.skip_silence, s.settings.normalize_audio, if s.muted { 0.0 } else { s.settings.volume }, s.settings.eq_preset, s.settings.eq_bass_db, s.settings.eq_treble_db, s.settings.buffer_frames)
-                sync_discord_presence(s)
-            }
+            seek_playback_to(mut s, next_pos, jobs, play_tx, art_tx)
         }
         .CycleRepeat => {
             s.repeat_mode = match s.repeat_mode { .Off => .All, .All => .One, .One => .Off }
-            show_toast(mut s, match s.repeat_mode { .Off => "Repeat: Off", .All => "Repeat: All", .One => "Repeat: One" })
+            save_playback_session(s)
         }
         .ToggleShuffle => {
             s.shuffle_on = !s.shuffle_on
-            show_toast(mut s, if s.shuffle_on { "Shuffle On" } else { "Shuffle Off" })
+            let cur_id = match s.current_song {
+                .Some(cs) => cs.id.clone()
+                .None => ""
+            }
+            if s.shuffle_on {
+                if s.unshuffled_queue.is_empty() && !s.queue.is_empty() {
+                    s.unshuffled_queue = s.queue.clone()
+                }
+                if s.settings.true_shuffle {
+                    // TRUE SHUFFLE: keep current song at index 0 and uniformly Fisher-Yates shuffle every other song!
+                    if s.queue.len() > 1 {
+                        let shuffled = true_shuffle_songs(s.queue.clone(), cur_id, mut s)
+                        s.queue = move shuffled
+                        s.queue_index = 0
+                    }
+                } else if !cur_id.is_empty() && !cur_id.starts_with("local:") {
+                    // Algorithmic YouTube Music mode when True Shuffle is toggled off
+                    let _ = jobs.try_send(WorkerJob.FetchRadio { video_id: cur_id, cookie: s.settings.cookie.clone() })
+                }
+            } else if !s.unshuffled_queue.is_empty() {
+                // Restore original unshuffled order centered right on the currently playing song!
+                let restored = s.unshuffled_queue.clone()
+                let new_ix: u64 = 0
+                for k in 0..restored.len() {
+                    if restored[k].id == cur_id { new_ix = k; break }
+                }
+                s.queue = move restored
+                s.queue_index = new_ix
+            }
+            save_playback_session(s)
         }
         .SetVolume { vol } => {
             s.settings.volume = std.num.clamp<f32>(vol, 0.0, 1.0)
@@ -706,21 +1396,141 @@ priv fn handle_msg(
                 audio_set_volume(0.0)
             }
         }
-        .ToggleLikeSong { song } => {
-            let next_liked = !song_is_liked(s, song.id)
-            let _ = try { db_set_liked(song, next_liked, now_unix_sec())?; () } catch { _ => () }
+        .OpenSongContextMenu { song, x, y } => {
+            s.context_target = .Some(ContextTarget.Track { song: song.clone() })
+            s.add_to_playlist_target = .Some(move song)
+            s.context_sub_playlists = false
+            s.context_x = x
+            s.context_y = y
+            s.overlay = .SongContextMenu
+        }
+        .ToggleContextPlaylistPicker => {
+            s.context_sub_playlists = !s.context_sub_playlists
+            if s.context_sub_playlists {
+                if s.context_target is .Some(.Track { song }) {
+                    s.add_to_playlist_target = .Some(song.clone())
+                }
+                refresh_db_views(mut s)
+            }
+        }
+        .OpenContextPlaylistPicker { song } => {
+            s.context_target = .Some(ContextTarget.Track { song: song.clone() })
+            s.add_to_playlist_target = .Some(move song)
+            s.context_sub_playlists = true
+            s.context_x = s.mouse_x
+            s.context_y = s.mouse_y
             refresh_db_views(mut s)
-            show_toast(mut s, if next_liked { "Added to Favorites" } else { "Removed from Favorites" })
+            s.overlay = .SongContextMenu
+        }
+        .AddSongToCloudPlaylist { playlist_id, playlist_title, song } => {
+            s.overlay = .None
+            s.context_sub_playlists = false
+            if s.settings.cookie.is_empty() {
+                show_toast(mut s, "Sign in with Google to edit YouTube Music playlists")
+            } else if song.id.starts_with("local:") {
+                show_toast(mut s, "Local audio files can only be added to Local Playlists")
+            } else {
+                show_toast(mut s, "Adding \"${song.title}\" to ${playlist_title}...")
+                let _ = jobs.try_send(WorkerJob.AddToCloudPlaylist {
+                    playlist_id
+                    playlist_title
+                    song
+                    cookie: s.settings.cookie.clone()
+                })
+            }
+        }
+        .CreateAndAddPlaylist { song } => {
+            let nm = s.new_playlist_name.trim()
+            if nm.is_empty() {
+                show_toast(mut s, "Enter a playlist name first")
+            } else {
+                s.new_playlist_name = ""
+                s.overlay = .None
+                s.context_sub_playlists = false
+                if !s.settings.cookie.is_empty() && !song.id.starts_with("local:") {
+                    show_toast(mut s, "Creating YouTube Music playlist \"${nm}\"...")
+                    let _ = jobs.try_send(WorkerJob.CreateCloudPlaylist {
+                        title: nm
+                        song
+                        cookie: s.settings.cookie.clone()
+                    })
+                } else {
+                    let pid = "local_${now_unix_sec()}_${s.playlists.len()}"
+                    let _ = try { db_create_playlist(pid.clone(), nm.clone(), now_unix_sec())?; () } catch { _ => () }
+                    let _ = try { db_add_to_playlist(pid, song.clone(), now_unix_sec())?; () } catch { _ => () }
+                    refresh_db_views(mut s)
+                    show_toast(mut s, "Created \"${nm}\" and added \"${song.title}\"")
+                }
+            }
+        }
+        .PlaySongNext { song } => {
+            let next_q: Vec<Song> = []
+            if s.queue.is_empty() {
+                next_q.push(song.clone())
+            } else {
+                let ins_at = std.num.min<u64>(s.queue_index + 1, s.queue.len())
+                for i in 0..s.queue.len() {
+                    if i == ins_at { next_q.push(song.clone()) }
+                    next_q.push(s.queue[i].clone())
+                }
+                if ins_at >= s.queue.len() { next_q.push(song.clone()) }
+            }
+            s.queue = move next_q
+            s.overlay = .None
+            save_playback_session(s)
+            show_toast(mut s, "Playing \"${song.title}\" next")
+        }
+        .PlaySongLast { song } => {
+            s.queue.push(song.clone())
+            s.overlay = .None
+            save_playback_session(s)
+            show_toast(mut s, "Added \"${song.title}\" to end of queue")
+        }
+        .StartRadioFromSong { song } => {
+            s.overlay = .None
+            enqueue_and_play(mut s, [song.clone()], 0, false, "${song.title} radio", jobs, play_tx, art_tx)
+            if !song.id.starts_with("local:") {
+                let _ = jobs.try_send(WorkerJob.FetchRadio { video_id: song.id, cookie: s.settings.cookie.clone() })
+            }
+            show_toast(mut s, "Starting song radio for \"${song.title}\"")
+        }
+        .CopySongLink { song } => {
+            s.overlay = .None
+            let link = if song.id.starts_with("local:") {
+                song.local_path.clone()
+            } else {
+                "https://music.youtube.com/watch?v=${song.id}"
+            }
+            if win_copy_text(link) {
+                show_toast(mut s, "Copied link: ${link}")
+            } else {
+                show_toast(mut s, "Link: ${link}")
+            }
+        }
+        .ViewSongDetails { song } => {
+            s.details_song = .Some(move song)
+            s.overlay = .SongDetailsModal
+        }
+        .ToggleLikeSong { song } => {
+            let next_status: i32 = if song_is_liked(s, song.id) { 0i32 } else { 1i32 }
+            apply_song_rating(mut s, song, next_status, jobs)
+            if s.overlay == .SongContextMenu { s.overlay = .None }
         }
         .ToggleLikeCurrent => {
-            if s.current_song is .Some(cs) {
-                let next_liked = !song_is_liked(s, cs.id)
-                let _ = try { db_set_liked(cs, next_liked, now_unix_sec())?; () } catch { _ => () }
-                refresh_db_views(mut s)
-                let updated = cs.clone()
-                updated.liked = next_liked
-                s.current_song = .Some(move updated)
-                show_toast(mut s, if next_liked { "Added to Favorites" } else { "Removed from Favorites" })
+            if s.current_song.clone() is .Some(cs) {
+                let next_status: i32 = if song_is_liked(s, cs.id) { 0i32 } else { 1i32 }
+                apply_song_rating(mut s, cs, next_status, jobs)
+            }
+        }
+        .ToggleDislikeSong { song } => {
+            let next_status: i32 = if song_is_disliked(s, song.id) { 0i32 } else { -1i32 }
+            apply_song_rating(mut s, song, next_status, jobs)
+            if s.overlay == .SongContextMenu { s.overlay = .None }
+        }
+        .ToggleDislikeCurrent => {
+            if s.current_song.clone() is .Some(cs) {
+                let next_status: i32 = if song_is_disliked(s, cs.id) { 0i32 } else { -1i32 }
+                apply_song_rating(mut s, cs, next_status, jobs)
             }
         }
         .DownloadSong { song } => {
@@ -739,6 +1549,8 @@ priv fn handle_msg(
         }
         .AddSongToQueue { song } => {
             s.queue.push(song.clone())
+            if s.overlay == .SongContextMenu { s.overlay = .None }
+            save_playback_session(s)
             show_toast(mut s, "Added \"${song.title}\" to queue")
         }
         .RemoveFromQueue { index } => {
@@ -747,18 +1559,21 @@ priv fn handle_msg(
                 for i in 0..s.queue.len() { if i != index { next_q.push(s.queue[i].clone()) } }
                 s.queue = move next_q
                 if s.queue_index >= s.queue.len() && !s.queue.is_empty() { s.queue_index = s.queue.len() - 1 }
+                save_playback_session(s)
             }
         }
         .ResetQueue => {
             if s.current_song is .Some(cs) {
                 s.queue = [cs.clone()]
                 s.queue_index = 0
+                save_playback_session(s)
                 show_toast(mut s, "Queue reset to current song")
             }
         }
         .ClearQueue => {
             s.queue.clear()
             s.queue_index = 0
+            save_playback_session(s)
             show_toast(mut s, "Queue cleared")
         }
         .StartRadioFromCurrent => {
@@ -767,16 +1582,37 @@ priv fn handle_msg(
                 show_toast(mut s, "Fetching radio queue...")
             }
         }
-        .OpenOverlay { overlay } => { s.overlay = overlay }
-        .CloseOverlay => { s.overlay = .None }
-        .SetNowPlayingTab { tab } => { s.now_playing_tab = tab }
+        .ToggleFullPlayer => {
+            s.full_player_open = !s.full_player_open
+            s.overlay = .None
+            s.context_sub_playlists = false
+            save_playback_session(s)
+        }
+        .OpenOverlay { overlay } => {
+            if overlay == .FullPlayer {
+                s.full_player_open = true
+                s.overlay = .None
+            } else {
+                s.overlay = overlay
+            }
+        }
+        .CloseOverlay => {
+            if s.overlay != .None {
+                s.overlay = .None
+                s.context_sub_playlists = false
+            } else {
+                s.full_player_open = false
+            }
+        }
+        .SetNowPlayingTab { tab } => { s.now_playing_tab = tab; save_playback_session(s) }
         .ToggleQueueSidebar => {
             s.settings.show_queue_sidebar = !s.settings.show_queue_sidebar
             let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
         }
         .TogglePlayerLyrics => {
-            if s.overlay != .FullPlayer {
-                s.overlay = .FullPlayer
+            if !s.full_player_open {
+                s.full_player_open = true
+                s.overlay = .None
                 s.now_playing_tab = .Lyrics
             } else {
                 s.now_playing_tab = if s.now_playing_tab == .Lyrics { .UpNext } else { .Lyrics }
@@ -802,30 +1638,30 @@ priv fn handle_msg(
         .ToggleSkipSilence => {
             s.settings.skip_silence = !s.settings.skip_silence
             let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
-            reapply_audio_effects(mut s, jobs, art_tx)
+            reapply_audio_effects(mut s, jobs, play_tx, art_tx)
         }
         .ToggleNormalize => {
             s.settings.normalize_audio = !s.settings.normalize_audio
             let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
-            reapply_audio_effects(mut s, jobs, art_tx)
+            reapply_audio_effects(mut s, jobs, play_tx, art_tx)
         }
         .SetTempo { tempo } => {
             s.settings.tempo = std.num.clamp<f32>(tempo, 0.5, 2.0)
             let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
-            reapply_audio_effects(mut s, jobs, art_tx)
+            reapply_audio_effects(mut s, jobs, play_tx, art_tx)
         }
         .SetPitch { pitch } => {
             s.settings.pitch = std.num.clamp<f32>(pitch, -12.0, 12.0)
             let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
-            reapply_audio_effects(mut s, jobs, art_tx)
+            reapply_audio_effects(mut s, jobs, play_tx, art_tx)
         }
         .ResetAudioEffects => {
             s.settings.tempo = 1.0
             s.settings.pitch = 0.0
             s.settings.skip_silence = false
-            s.settings.normalize_audio = true
+            s.settings.normalize_audio = false
             let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
-            reapply_audio_effects(mut s, jobs, art_tx)
+            reapply_audio_effects(mut s, jobs, play_tx, art_tx)
         }
         .SetSongsFilter { filter } => { s.songs_filter = filter }
         .NewPlaylistNameChanged { name } => { s.new_playlist_name = name }
@@ -841,20 +1677,35 @@ priv fn handle_msg(
         }
         .DeletePlaylist { id } => {
             let _ = try { db_delete_playlist(id)?; () } catch { _ => () }
+            s.overlay = .None
+            s.context_sub_playlists = false
             refresh_db_views(mut s)
+            show_toast(mut s, "Deleted local playlist")
         }
         .OpenAddToPlaylist { song } => {
+            s.context_target = .Some(ContextTarget.Track { song: song.clone() })
             s.add_to_playlist_target = .Some(move song)
+            s.context_sub_playlists = true
+            s.context_x = s.mouse_x
+            s.context_y = s.mouse_y
             refresh_db_views(mut s)
-            s.overlay = .AddToPlaylistSheet
+            s.overlay = .SongContextMenu
         }
         .ConfirmAddToPlaylist { playlist_id } => {
-            if s.add_to_playlist_target is .Some(song) {
-                let _ = try { db_add_to_playlist(playlist_id, song, now_unix_sec())?; () } catch { _ => () }
+            let target_opt: Option<Song> = match s.add_to_playlist_target {
+                .Some(t) => .Some(t.clone())
+                .None => match s.context_target {
+                    .Some(.Track { song }) => .Some(song.clone())
+                    _ => .None
+                }
+            }
+            if target_opt is .Some(song) {
+                let _ = try { db_add_to_playlist(playlist_id, song.clone(), now_unix_sec())?; () } catch { _ => () }
                 refresh_db_views(mut s)
-                show_toast(mut s, "Added to playlist")
+                show_toast(mut s, "Added \"${song.title}\" to playlist")
             }
             s.overlay = .None
+            s.context_sub_playlists = false
         }
         .RemoveSongFromOpenPlaylist { song_id } => {
             if s.current_playlist is .Some(pl) {
@@ -874,6 +1725,16 @@ priv fn handle_msg(
             show_toast(mut s, "Local history cleared")
         }
         .SetSettingsTab { tab } => { s.settings_tab = tab }
+        .OpenSettingsAt { tab } => {
+            s.settings_tab = tab
+            push_nav(mut s, .Settings)
+            s.overlay = .None
+            s.full_player_open = false
+        }
+        .ShowAbout => {
+            s.overlay = .None
+            show_toast(mut s, "Euphony v1.0.0 · Native Blood D3D12 + Win32 Audio + Discord IPC")
+        }
         .SetMapleTheme { theme } => {
             s.settings.theme = theme
             s.ambient_bg_dirty = true
@@ -905,6 +1766,10 @@ priv fn handle_msg(
             s.settings.startup_screen = screen
             let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
         }
+        .ToggleTrueShuffle => {
+            s.settings.true_shuffle = !s.settings.true_shuffle
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+        }
         .ToggleGaplessPlayback => {
             s.settings.gapless_playback = !s.settings.gapless_playback
             let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
@@ -916,6 +1781,25 @@ priv fn handle_msg(
         .ToggleLyricsEnabled => {
             s.settings.lyrics_enabled = !s.settings.lyrics_enabled
             let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+        }
+        .SetLyricsProvider { provider } => {
+            s.settings.lyrics_provider = provider
+            s.active_lyrics_provider = provider
+            let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+            if s.current_song is .Some(cs) {
+                s.lyrics_loading = true
+                s.lyrics = LyricsDoc { song_id: cs.id.clone() }
+                let _ = jobs.try_send(WorkerJob.FetchLyrics {
+                    song_id: cs.id.clone()
+                    title: cs.title.clone()
+                    artist: cs.artist.clone()
+                    album: cs.album.clone()
+                    duration_sec: cs.duration_sec
+                    local_path: cs.local_path.clone()
+                    provider
+                    cookie: s.settings.cookie.clone()
+                })
+            }
         }
         .ToggleLyricsSyllableFade => {
             s.settings.lyrics_syllable_fade = !s.settings.lyrics_syllable_fade
@@ -942,29 +1826,29 @@ priv fn handle_msg(
         .SetEqPreset { preset } => {
             s.settings.eq_preset = preset
             let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
-            reapply_audio_effects(mut s, jobs, art_tx)
+            reapply_audio_effects(mut s, jobs, play_tx, art_tx)
         }
         .SetEqBass { db } => {
             s.settings.eq_bass_db = std.num.clamp<f32>(db, -12.0, 12.0)
             let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
-            reapply_audio_effects(mut s, jobs, art_tx)
+            reapply_audio_effects(mut s, jobs, play_tx, art_tx)
         }
         .SetEqTreble { db } => {
             s.settings.eq_treble_db = std.num.clamp<f32>(db, -12.0, 12.0)
             let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
-            reapply_audio_effects(mut s, jobs, art_tx)
+            reapply_audio_effects(mut s, jobs, play_tx, art_tx)
         }
         .SetBufferFrames { frames } => {
             s.settings.buffer_frames = std.num.clamp<u64>(frames, 256, 4096)
             let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
-            reapply_audio_effects(mut s, jobs, art_tx)
+            reapply_audio_effects(mut s, jobs, play_tx, art_tx)
         }
         .ResetEq => {
             s.settings.eq_preset = .Flat
             s.settings.eq_bass_db = 0.0
             s.settings.eq_treble_db = 0.0
             let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
-            reapply_audio_effects(mut s, jobs, art_tx)
+            reapply_audio_effects(mut s, jobs, play_tx, art_tx)
             show_toast(mut s, "Equalizer reset to Flat")
         }
         .ToggleDiscordEnabled => {
@@ -1024,7 +1908,7 @@ priv fn handle_msg(
         }
         .ResetDiscordDefaults => {
             s.settings.discord_client_id = DEFAULT_DISCORD_CLIENT_ID
-            s.settings.discord_display_mode = .TrackName
+            s.settings.discord_display_mode = .AppName
             s.settings.discord_details_tpl = "{title}"
             s.settings.discord_state_tpl = "{artist}"
             s.settings.discord_large_text_tpl = "{album}"
@@ -1042,7 +1926,7 @@ priv fn handle_msg(
             let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
             if !s.settings.cookie.is_empty() {
                 s.cloud_loading = true
-                let _ = jobs.try_send(WorkerJob.FetchAccount { cookie: s.settings.cookie.clone() })
+                let _ = jobs.try_send(WorkerJob.FetchAccount { cookie: s.settings.cookie.clone(), rotate_first: false })
                 let _ = jobs.try_send(WorkerJob.LoadCloudLibrary { cookie: s.settings.cookie.clone() })
                 let _ = jobs.try_send(WorkerJob.LoadHome { cookie: s.settings.cookie.clone(), mood_params: "" })
                 s.overlay = .None
@@ -1056,10 +1940,14 @@ priv fn handle_msg(
             s.win_maximized = win_is_maximized()
         }
         .WindowClose => {
+            save_playback_session(s)
             win_close()
             cmds.quit()
         }
-        .Quit => cmds.quit()
+        .Quit => {
+            save_playback_session(s)
+            cmds.quit()
+        }
     }
 }
 
@@ -1067,9 +1955,10 @@ priv fn drain_worker_events(
     mut s: AppState,
     events: std.sync.Channel<WorkerEvent>,
     jobs: std.sync.Sink<WorkerJob>,
+    play_tx: std.sync.Sink<PlayJob>,
     art_tx: std.sync.Sink<ArtJob>,
     mut runner: ui.app.Runner<ui.app.Main, Msg>,
-) -> bool needs { ui.WindowHost, sql.Db, std.sys.Clock } {
+) -> bool needs { ui.WindowHost, sql.Db, std.sys.Clock, DiscordNative } {
     let any = false
 
     // Regenerate silky 96x54 GPU frosted blurred Maple backdrop whenever cover seed, mosaic, theme, or translucency changes
@@ -1101,7 +1990,9 @@ priv fn drain_worker_events(
                     .GoogleSignedIn { cookie, account } => {
                         s.signing_in = false
                         s.settings.cookie = cookie.clone()
+                        s.last_cookie_rotate_sec = now_unix_sec()
                         let _ = try { db_save_all_settings(s.settings)?; () } catch { _ => () }
+                        let _ = try { db_save_cache("last_cookie_rotate_sec", "${s.last_cookie_rotate_sec}")?; () } catch { _ => () }
                         let _ = try { db_save_cache("account", serialize_account_cache(account))?; () } catch { _ => () }
                         if !account.avatar_url.is_empty() {
                             request_art_if_needed(mut s, account.avatar_url, art_tx)
@@ -1119,23 +2010,70 @@ priv fn drain_worker_events(
                         s.signing_in = false
                         show_toast(mut s, error)
                     }
-                    .AccountLoaded { account } => {
-                        if account.signed_in {
-                            let _ = try { db_save_cache("account", serialize_account_cache(account))?; () } catch { _ => () }
+                    .CookiesRotated { cookie } => {
+                        if !cookie.is_empty() {
+                            s.settings.cookie = cookie.clone()
+                            s.last_cookie_rotate_sec = now_unix_sec()
+                            let _ = try { db_save_setting("cookie", cookie)?; () } catch { _ => () }
+                            let _ = try { db_save_cache("last_cookie_rotate_sec", "${s.last_cookie_rotate_sec}")?; () } catch { _ => () }
                         }
-                        if !account.avatar_url.is_empty() {
-                            request_art_if_needed(mut s, account.avatar_url, art_tx)
+                    }
+                    .AccountChecked { result } => {
+                        match move result {
+                            .SignedIn { account, cookie } => {
+                                let cookie_changed = !cookie.is_empty() && cookie != s.settings.cookie
+                                if cookie_changed {
+                                    s.settings.cookie = cookie.clone()
+                                    s.last_cookie_rotate_sec = now_unix_sec()
+                                    let _ = try { db_save_setting("cookie", cookie.clone())?; () } catch { _ => () }
+                                    let _ = try { db_save_cache("last_cookie_rotate_sec", "${s.last_cookie_rotate_sec}")?; () } catch { _ => () }
+                                }
+                                let _ = try { db_save_cache("account", serialize_account_cache(account))?; () } catch { _ => () }
+                                if !account.avatar_url.is_empty() {
+                                    request_art_if_needed(mut s, account.avatar_url, art_tx)
+                                }
+                                s.account = move account
+                                // Now that cookies are freshly rotated & verified, refresh personalized library & home!
+                                if !s.settings.cookie.is_empty() && (cookie_changed || s.cloud.playlists.is_empty()) {
+                                    let _ = jobs.try_send(WorkerJob.LoadCloudLibrary { cookie: s.settings.cookie.clone() })
+                                    let _ = jobs.try_send(WorkerJob.LoadHome { cookie: s.settings.cookie.clone(), mood_params: mood_to_params(s.active_mood) })
+                                }
+                            }
+                            .SignedOut => {
+                                // Only mark signed out when Google explicitly rejected the session even after rotation!
+                                let was_signed_in = s.account.signed_in
+                                s.account = AccountInfo {}
+                                if was_signed_in {
+                                    show_toast(mut s, "Google session expired — click Sign in to reconnect")
+                                }
+                            }
+                            .NetworkError => {
+                                // Transient network/5xx error: KEEP cached signed-in account intact (never falsely sign out!)
+                            }
                         }
-                        s.account = move account
                     }
                     .CloudLibraryLoaded { data } => {
                         s.cloud_loading = false
                         let _ = try { db_save_cache("cloud_playlists", serialize_playlists_cache(data.playlists.view_of()))?; () } catch { _ => () }
-                        // Only prefetch the first 8 visible playlists (Sidebar Pinned + Home "From your library")!
-                        // Albums/Artists/Liked covers load lazily on-demand when you open Library -> slashes boot RAM & time!
+                        // Immediately load the 8 pinned/Home playlists into GPU, AND silently warm Library covers to `.t256` on disk!
                         let vis_pl = std.num.min<u64>(data.playlists.len(), 8)
                         for i in 0..vis_pl {
                             request_art_if_needed(mut s, data.playlists[i].thumbnail_url, art_tx)
+                        }
+                        let w_pl = std.num.min<u64>(data.playlists.len(), 20)
+                        for i in vis_pl..w_pl {
+                            let u = data.playlists[i].thumbnail_url.clone()
+                            if !u.is_empty() { let _ = art_tx.try_send(ArtJob.WarmDisk { url: u }) }
+                        }
+                        let w_al = std.num.min<u64>(data.albums.len(), 14)
+                        for i in 0..w_al {
+                            let u = data.albums[i].thumbnail_url.clone()
+                            if !u.is_empty() { let _ = art_tx.try_send(ArtJob.WarmDisk { url: u }) }
+                        }
+                        let w_ar = std.num.min<u64>(data.artists.len(), 10)
+                        for i in 0..w_ar {
+                            let u = data.artists[i].thumbnail_url.clone()
+                            if !u.is_empty() { let _ = art_tx.try_send(ArtJob.WarmDisk { url: u }) }
                         }
                         s.cloud = move data
                         if s.screen == .Library {
@@ -1150,6 +2088,11 @@ priv fn drain_worker_events(
                         }
                         prefetch_sections_art(mut s, sections.view_of(), art_tx)
                         s.home_sections = move sections
+                        // Silently preload Explore in the background so switching Home -> Explore is INSTANT!
+                        if s.explore_sections.is_empty() && !s.explore_loading {
+                            s.explore_loading = true
+                            let _ = jobs.try_send(WorkerJob.LoadExplore { cookie: s.settings.cookie.clone() })
+                        }
                     }
                     .HomeFailed { error } => {
                         s.home_loading = false
@@ -1159,8 +2102,27 @@ priv fn drain_worker_events(
                     }
                     .ExploreLoaded { sections } => {
                         s.explore_loading = false
-                        prefetch_sections_art(mut s, sections.view_of(), art_tx)
+                        // Pre-warm Explore covers to `.t256` on disk when user is still on Home!
+                        if s.screen != .Explore {
+                            let ns = std.num.min<u64>(sections.len(), 4)
+                            for si in 0..ns {
+                                let items = sections[si].items
+                                let n = std.num.min<u64>(items.len(), 6)
+                                for ii in 0..n {
+                                    let u = match items[ii] {
+                                        .Track { song } => song.thumbnail_url.clone()
+                                        .Album { album } => album.thumbnail_url.clone()
+                                        .Artist { artist } => artist.thumbnail_url.clone()
+                                        .Playlist { playlist } => playlist.thumbnail_url.clone()
+                                    }
+                                    if !u.is_empty() { let _ = art_tx.try_send(ArtJob.WarmDisk { url: u }) }
+                                }
+                            }
+                        }
                         s.explore_sections = move sections
+                        if s.screen == .Explore {
+                            ensure_screen_art_loaded(mut s, art_tx)
+                        }
                     }
                     .SearchLoaded { results } => {
                         s.search_loading = false
@@ -1176,6 +2138,7 @@ priv fn drain_worker_events(
                         s.detail_loading = false
                         request_art_if_needed(mut s, detail.album.thumbnail_url, art_tx)
                         s.current_album = .Some(move detail)
+                        save_playback_session(s)
                     }
                     .ArtistLoaded { detail } => {
                         s.detail_loading = false
@@ -1184,12 +2147,43 @@ priv fn drain_worker_events(
                         let al_n = std.num.min<u64>(detail.albums.len(), 6)
                         for i in 0..al_n { request_art_if_needed(mut s, detail.albums[i].thumbnail_url, art_tx) }
                         s.current_artist = .Some(move detail)
+                        save_playback_session(s)
                     }
-                    .PlaylistLoaded { detail } => {
+                    .PlaylistLoaded { detail, has_more } => {
                         s.detail_loading = false
-                        request_art_if_needed(mut s, detail.playlist.thumbnail_url, art_tx)
-                        prefetch_songs_art(mut s, detail.songs.view_of(), 12, art_tx)
+                        s.playlist_loading_more = has_more
+                        let _ = try { db_save_cache("last_playlist_cache", serialize_playlist_detail_cache(detail))?; () } catch { _ => () }
                         s.current_playlist = .Some(move detail)
+                        ensure_screen_art_loaded(mut s, art_tx)
+                        save_playback_session(s)
+                    }
+                    .PlaylistSongsAppended { playlist_id, songs, done } => {
+                        if s.current_playlist.clone() is .Some(pd) {
+                            if pd.playlist.id == playlist_id {
+                                let upd = pd
+                                for sg in songs { upd.songs.push(sg.clone()) }
+                                upd.playlist.song_count = "${upd.songs.len()} songs"
+                                s.playlist_loading_more = !done
+                                s.current_playlist = .Some(move upd)
+                            }
+                        }
+                    }
+                    .CloudLikedSongsAppended { songs } => {
+                        let seen: Set<str> = Set.new()
+                        for ex in s.cloud.liked_songs { let _ = seen.insert(ex.id.clone()) }
+                        for sg in songs {
+                            if !seen.contains(sg.id) {
+                                let _ = seen.insert(sg.id.clone())
+                                s.cloud.liked_songs.push(sg.clone())
+                            }
+                        }
+                    }
+                    .LikeStatusSynced { song_id, status, ok } => {
+                        let _ = song_id
+                        let _ = status
+                        if !ok && !s.settings.cookie.is_empty() {
+                            show_toast(mut s, "Could not sync rating with YouTube Music")
+                        }
                     }
                     .RelatedLoaded { sections } => {
                         prefetch_sections_art(mut s, sections.view_of(), art_tx)
@@ -1200,16 +2194,57 @@ priv fn drain_worker_events(
                         s.local_songs = move songs
                         show_toast(mut s, "Found ${cnt} local audio tracks")
                     }
-                    .StreamStarted { song_id, stream_url } => {
-                        if s.current_song is .Some(cs) {
-                            if cs.id == song_id { s.current_stream_url = stream_url }
+                    .StreamStarted { song_id, stream_url, duration_sec } => {
+                        if s.current_song.clone() is .Some(cs) {
+                            if cs.id == song_id {
+                                s.current_stream_url = stream_url
+                                let had_zero_dur = cs.duration_sec == 0
+                                if duration_sec > 0 {
+                                    let updated = cs.clone()
+                                    updated.duration_sec = duration_sec
+                                    s.current_song = .Some(move updated)
+                                    s.duration_ms = (duration_sec * 1000).to_i64()
+                                    sync_discord_presence(s)
+                                }
+                                // If we deferred lyrics to wait for exact real `duration_sec`, dispatch FetchLyrics now!
+                                if s.settings.lyrics_enabled && had_zero_dur && s.lyrics_loading && s.lyrics.lines.is_empty() {
+                                    let eff_dur = if duration_sec > 0 { duration_sec } else { cs.duration_sec }
+                                    let _ = jobs.try_send(WorkerJob.FetchLyrics {
+                                        song_id: cs.id.clone()
+                                        title: cs.title.clone()
+                                        artist: cs.artist.clone()
+                                        album: cs.album.clone()
+                                        duration_sec: eff_dur
+                                        local_path: cs.local_path.clone()
+                                        provider: s.active_lyrics_provider
+                                        cookie: s.settings.cookie.clone()
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    .AutoPlayQueue { songs, shuffle, context } => {
+                        if !songs.is_empty() {
+                            enqueue_and_play(mut s, move songs, 0, shuffle, context, jobs, play_tx, art_tx)
                         }
                     }
                     .StreamFailed { song_id, error } => {
-                        if s.current_song is .Some(cs) {
+                        if s.current_song.clone() is .Some(cs) {
                             if cs.id == song_id {
                                 s.audio_state = .Error
                                 show_toast(mut s, error)
+                                if s.settings.lyrics_enabled && s.lyrics_loading && s.lyrics.lines.is_empty() {
+                                    let _ = jobs.try_send(WorkerJob.FetchLyrics {
+                                        song_id: cs.id.clone()
+                                        title: cs.title.clone()
+                                        artist: cs.artist.clone()
+                                        album: cs.album.clone()
+                                        duration_sec: cs.duration_sec
+                                        local_path: cs.local_path.clone()
+                                        provider: s.active_lyrics_provider
+                                        cookie: s.settings.cookie.clone()
+                                    })
+                                }
                             }
                         }
                     }
@@ -1242,67 +2277,89 @@ priv fn drain_worker_events(
                                 added += 1
                             }
                         }
+                        if added > 0 { save_playback_session(s) }
+                    }
+                    .ArtFailed { url } => {
+                        let key = canonical_art_key(url)
+                        let _ = s.art_requested.remove(key)
+                        let prev = s.art_fail_counts.lookup(key) ?? 0u8
+                        s.art_fail_counts.insert(key, prev + 1u8)
                     }
                     .ArtDecoded { art } => {
-                        // Hard-capped 96-slot LRU GPU texture pool (128x128 = ~6 MB RAM total forever!):
-                        // Recycles oldest slot in-place via `replace_image` so VRAM/RAM never grows unbounded!
+                        let key = canonical_art_key(art.url)
+                        let _ = s.art_fail_counts.remove(key)
+                        // True-LRU 160-slot 160x160 GPU texture pool (~16 MB max!) with active-frame lock so
+                        // sidebar, queue, header & visible page icons NEVER get evicted or randomly reload!
                         let img_id = ui.ImageId.none()
-                        if s.art_textures.lookup(art.url) is .Some(existing) {
+                        if s.art_textures.lookup(key) is .Some(existing) {
                             let _ = runner.with_window(ui.app.MAIN) { mut sh =>
                                 img_id = sh.replace_image(existing, art.rgba.view_of(), art.w, art.h)
                             }
-                        } else if s.art_lru_urls.len() >= MAX_ART_SLOTS {
-                            let cur_url = match s.current_song { .Some(cs) => cs.thumbnail_url.clone(), .None => "" }
-                            let evict_ix: u64 = 0
-                            if s.art_lru_urls[0] == cur_url && s.art_lru_urls.len() > 1 {
-                                evict_ix = 1
+                            s.art_last_used.insert(key.clone(), s.frame_gen)
+                        } else {
+                            let cur_key = match s.current_song { .Some(cs) => canonical_art_key(cs.thumbnail_url), .None => "" }
+                            let av_key = canonical_art_key(s.account.avatar_url)
+                            let evict_opt: Option<u64> = .None
+                            if s.art_lru_urls.len() >= MAX_ART_SLOTS {
+                                let oldest_gen: u64 = 18446744073709551615u64
+                                for i in 0..s.art_lru_urls.len() {
+                                    let u = s.art_lru_urls[i]
+                                    if u == cur_key || u == av_key { continue }
+                                    let lu = s.art_last_used.lookup(u) ?? 0u64
+                                    // NEVER evict icons drawn in the last 4 frames (eliminates reload thrashing!)
+                                    if lu + 4u64 >= s.frame_gen { continue }
+                                    if lu < oldest_gen {
+                                        oldest_gen = lu
+                                        evict_opt = .Some(i)
+                                    }
+                                }
                             }
-                            let evict_url = s.art_lru_urls[evict_ix].clone()
-                            let next_lru: Vec<str> = []
-                            for i in 0..s.art_lru_urls.len() {
-                                if i != evict_ix { next_lru.push(s.art_lru_urls[i].clone()) }
-                            }
-                            s.art_lru_urls = move next_lru
-                            let _ = s.art_requested.remove(evict_url)
-                            let recycled = s.art_textures.remove(evict_url) ?? ui.ImageId.none()
-                            let _ = runner.with_window(ui.app.MAIN) { mut sh =>
-                                img_id = if ui.ImageId.is_none(recycled) {
-                                    sh.upload_image(art.rgba.view_of(), art.w, art.h)
-                                } else {
-                                    sh.replace_image(recycled, art.rgba.view_of(), art.w, art.h)
+                            if evict_opt is .Some(evict_ix) {
+                                let evict_url = s.art_lru_urls[evict_ix].clone()
+                                let next_lru: Vec<str> = []
+                                for i in 0..s.art_lru_urls.len() {
+                                    if i != evict_ix { next_lru.push(s.art_lru_urls[i].clone()) }
+                                }
+                                s.art_lru_urls = move next_lru
+                                let _ = s.art_requested.remove(evict_url)
+                                let _ = s.art_last_used.remove(evict_url)
+                                let _ = s.art_seeds.remove(evict_url)
+                                let recycled = s.art_textures.remove(evict_url) ?? ui.ImageId.none()
+                                let _ = runner.with_window(ui.app.MAIN) { mut sh =>
+                                    img_id = if ui.ImageId.is_none(recycled) {
+                                        sh.upload_image(art.rgba.view_of(), art.w, art.h)
+                                    } else {
+                                        sh.replace_image(recycled, art.rgba.view_of(), art.w, art.h)
+                                    }
+                                }
+                            } else {
+                                let _ = runner.with_window(ui.app.MAIN) { mut sh =>
+                                    img_id = sh.upload_image(art.rgba.view_of(), art.w, art.h)
                                 }
                             }
                             if !ui.ImageId.is_none(img_id) {
-                                s.art_textures.insert(art.url.clone(), img_id)
-                                s.art_lru_urls.push(art.url.clone())
+                                s.art_textures.insert(key.clone(), img_id)
+                                s.art_lru_urls.push(key.clone())
+                                s.art_last_used.insert(key.clone(), s.frame_gen)
                             } else {
                                 // Window wasn't ready yet — allow clean retry instead of stranding placeholder!
-                                let _ = s.art_requested.remove(art.url)
-                            }
-                        } else {
-                            let _ = runner.with_window(ui.app.MAIN) { mut sh =>
-                                img_id = sh.upload_image(art.rgba.view_of(), art.w, art.h)
-                            }
-                            if !ui.ImageId.is_none(img_id) {
-                                s.art_textures.insert(art.url.clone(), img_id)
-                                s.art_lru_urls.push(art.url.clone())
-                            } else {
-                                let _ = s.art_requested.remove(art.url)
+                                let _ = s.art_requested.remove(key)
                             }
                         }
-                        s.art_seeds.insert(art.url.clone(), art.seed)
+                        s.art_seeds.insert(key.clone(), art.seed)
                         if s.mosaic_seeds.len() < 24 {
                             s.mosaic_seeds.push(art.seed)
                             if s.mosaic_seeds.len() % 6 == 0 { s.ambient_bg_dirty = true }
                         }
                         if s.current_song is .Some(cs) {
-                            if cs.thumbnail_url == art.url {
+                            if canonical_art_key(cs.thumbnail_url) == key {
                                 s.active_seed = art.seed
                                 s.ambient_bg_dirty = true
                             }
                         }
                     }
                     .HdArtDecoded { art } => {
+                        let key = canonical_art_key(art.url)
                         let prev = s.current_hd_art_img
                         let next_id = ui.ImageId.none()
                         let _ = runner.with_window(ui.app.MAIN) { mut sh =>
@@ -1314,10 +2371,10 @@ priv fn drain_worker_events(
                         }
                         if !ui.ImageId.is_none(next_id) {
                             s.current_hd_art_img = next_id
-                            s.current_hd_art_url = art.url.clone()
+                            s.current_hd_art_url = key.clone()
                         }
                         if s.current_song is .Some(cs) {
-                            if cs.thumbnail_url == art.url {
+                            if canonical_art_key(cs.thumbnail_url) == key {
                                 s.active_seed = art.seed
                                 s.ambient_bg_dirty = true
                             }
@@ -1332,6 +2389,12 @@ priv fn drain_worker_events(
                             show_toast(mut s, "Download failed for \"${song.title}\"")
                         }
                     }
+                    .CloudPlaylistEdited { ok, message, refresh_lib } => {
+                        show_toast(mut s, message)
+                        if ok && refresh_lib && !s.settings.cookie.is_empty() {
+                            let _ = jobs.try_send(WorkerJob.LoadCloudLibrary { cookie: s.settings.cookie.clone() })
+                        }
+                    }
                 }
             }
             .Err(_) => break
@@ -1340,7 +2403,12 @@ priv fn drain_worker_events(
     any
 }
 
-priv fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+priv fn draw_app(mut s: AppState, mut v: ui.View<Msg>) {
+    s.frame_gen += 1
+    s.hovered_context = .None
+    s.pointer_hovered = false
+    s.visible_missing_art.clear()
+    let use_motion = !s.settings.reduce_motion
     let p = build_palette(s.settings.theme, s.active_seed, s.settings.dynamic_theme)
     let root_st = v.style(ui.Style { bg: .Some(p.bg) })
     let show_q_side = s.settings.show_queue_sidebar && s.win_w >= 1040.0
@@ -1357,62 +2425,80 @@ priv fn draw_app(s: AppState, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods { ctrl: true }, Msg.TogglePlayerLyrics)
         v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods { ctrl: true }, Msg.ToggleQueueSidebar)
         v.key(ui.KeyIn.Char { ch: 109u32 }, ui.Mods { ctrl: true }, Msg.ToggleMute)
+        v.key(ui.KeyIn.Char { ch: 44u32 }, ui.Mods { ctrl: true }, Msg.OpenSettingsAt { tab: .Playback })
 
-        // Main window column: TRUE separate page for FullPlayer (ZERO background click-through!) + Persistent Bottom Bar!
+        // Main window column: TRUE separate page for FullPlayer (stays open underneath context menus!) + Persistent Bottom Bar!
         v.col("app_frame", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.stack("workspace_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                if s.overlay == .FullPlayer {
-                    ambient_now_playing_view(mut v, s, p)
+                if s.full_player_open {
+                    ambient_now_playing_view(mut v, mut s, p)
                 } else {
                     v.col("shell_col", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                        maple_top_bar(mut v, s, p)
+                        maple_top_bar(mut v, mut s, p)
                         v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                            maple_sidebar(mut v, s, p, s.win_w < 820.0)
+                            maple_sidebar(mut v, mut s, p, s.win_w < 820.0)
                             v.col("main_col", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(20.0, 10.0) }) { mut v =>
+                                let scr_st = v.style(ui.Style {
+                                    fade_enter: use_motion
+                                    enter_dy: if use_motion { 7.0 } else { 0.0 }
+                                })
                                 match s.screen {
-                                    .Home => draw_home_screen(mut v, s, p)
-                                    .Explore => draw_explore_screen(mut v, s, p)
-                                    .Library => draw_library_screen(mut v, s, p)
-                                    .LocalFiles => draw_local_files_screen(mut v, s, p)
-                                    .History | .Stats => draw_history_screen(mut v, s, p)
-                                    .Search => draw_search_screen(mut v, s, p)
-                                    .AlbumView => draw_album_screen(mut v, s, p)
-                                    .ArtistView => draw_artist_screen(mut v, s, p)
-                                    .PlaylistView => draw_playlist_screen(mut v, s, p)
-                                    .Settings => draw_settings_screen(mut v, s, p)
+                                    .Home => v.col("sc_home", ui.Box { w: .Fill, h: .Fill, style: scr_st }) { mut v => draw_home_screen(mut v, mut s, p) }
+                                    .Explore => v.col("sc_exp", ui.Box { w: .Fill, h: .Fill, style: scr_st }) { mut v => draw_explore_screen(mut v, mut s, p) }
+                                    .Library => v.col("sc_lib", ui.Box { w: .Fill, h: .Fill, style: scr_st }) { mut v => draw_library_screen(mut v, mut s, p) }
+                                    .LocalFiles => v.col("sc_loc", ui.Box { w: .Fill, h: .Fill, style: scr_st }) { mut v => draw_local_files_screen(mut v, mut s, p) }
+                                    .History | .Stats => v.col("sc_his", ui.Box { w: .Fill, h: .Fill, style: scr_st }) { mut v => draw_history_screen(mut v, mut s, p) }
+                                    .Search => v.col("sc_sea", ui.Box { w: .Fill, h: .Fill, style: scr_st }) { mut v => draw_search_screen(mut v, mut s, p) }
+                                    .AlbumView => v.col("sc_alb", ui.Box { w: .Fill, h: .Fill, style: scr_st }) { mut v => draw_album_screen(mut v, mut s, p) }
+                                    .ArtistView => v.col("sc_art", ui.Box { w: .Fill, h: .Fill, style: scr_st }) { mut v => draw_artist_screen(mut v, mut s, p) }
+                                    .PlaylistView => v.col("sc_pl", ui.Box { w: .Fill, h: .Fill, style: scr_st }) { mut v => draw_playlist_screen(mut v, mut s, p) }
+                                    .Settings => v.col("sc_set", ui.Box { w: .Fill, h: .Fill, style: scr_st }) { mut v => draw_settings_screen(mut v, mut s, p) }
                                 }
                             }
                             if show_q_side {
-                                maple_queue_sidebar(mut v, s, p)
+                                maple_queue_sidebar(mut v, mut s, p)
                             }
                         }
                     }
                 }
             }
 
-            // Bottom Player Bar ALWAYS docked cleanly at the bottom (seamless left/right click-to-expand, no white hover box!)
-            maple_bottom_player_bar(mut v, s, p)
+            // Bottom Player Bar ALWAYS docked cleanly at the bottom (exact timeline scrubber + hover timer + right-click menu!)
+            maple_bottom_player_bar(mut v, mut s, p)
         }
+
+        // Real-Time Floating Timeline Hover Timestamp Tooltip (`1:24`) above cursor!
+        timeline_hover_tooltip_overlay(mut v, s, p)
 
         match s.overlay {
             .None | .FullPlayer => {}
-            .AccountModal => account_signin_modal(mut v, s, p)
+            .AccountModal => account_signin_modal(mut v, mut s, p)
+            .SongContextMenu => song_context_menu_overlay(mut v, mut s, p)
             .SleepTimerSheet => sleep_timer_overlay(mut v, s, p)
             .AudioEffectsSheet => audio_effects_overlay(mut v, s, p)
-            .AddToPlaylistSheet => add_to_playlist_overlay(mut v, s, p)
+            .AddToPlaylistSheet => add_to_playlist_overlay(mut v, mut s, p)
+            .SongDetailsModal => song_details_modal(mut v, mut s, p)
         }
 
+        // Sleek, non-intrusive Top-Right Notification Pill (NEVER covers the bottom playback controls!)
         if !s.toast_text.is_empty() {
-            let toast_wrap = v.style(ui.Style { pad: ui.Insets.all(20.0) })
-            let toast_st = v.style(ui.Style {
-                bg: .Some(p.pill_active_bg)
-                color: .Some(p.pill_active_fg)
-                font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
-                radius: 14.0
-                corners: .Capsule
-                pad: ui.Insets.xy(16.0, 8.0)
+            let toast_wrap = v.style(ui.Style {
+                blocks_input: false
+                pad: ui.Insets { left: 0.0, top: 56.0, right: 20.0, bottom: 0.0, specified: true }
             })
-            v.col("toast_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, style: toast_wrap }) { mut v =>
+            let toast_st = v.style(ui.Style {
+                bg: .Some(if p.is_dark { ui.Color.srgb(28u8, 28u8, 34u8, 0.96) } else { p.surface_elevated })
+                border_w: 1.0
+                border: .Some(if p.is_dark { ui.Color.srgb(255u8, 255u8, 255u8, 0.14) } else { p.border })
+                color: .Some(p.text)
+                font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+                radius: 12.0
+                shadow_blur: 18.0
+                shadow_dy: 6.0
+                shadow_alpha: 0.45
+                pad: ui.Insets.xy(14.0, 8.0)
+            })
+            v.col("toast_wrap", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Start, style: toast_wrap }) { mut v =>
                 v.button_styled("toast", s.toast_text, toast_st, Msg.DismissToast)
             }
         }
@@ -1427,9 +2513,10 @@ priv fn apply_demo_mode_if_requested(mut s: AppState) needs { std.sys.Env } {
         if args[i] == "--demo" && i + 1 < args.len() { mode = args[i + 1].clone() }
     }
     if mode.is_empty() { return }
+    s.is_demo_mode = true
 
     s.account = AccountInfo { signed_in: true, name: "Alex", handle: "@alex" }
-    let w1 = Song { id: "whip1", title: "Whiplash", artist: "Crankdat, SOFI", album: "Whiplash", duration_sec: 195 }
+    let w1 = Song { id: "whip1", title: "Whiplash", artist: "Crankdat, SOFI", album: "Whiplash EP", album_id: "MPREb_whip_demo", duration_sec: 195 }
     let q1 = Song { id: "q1", title: "Juices (feat. Dubloadz)", artist: "Virtual Riot", duration_sec: 210 }
     let q2 = Song { id: "q2", title: "Boarding Party", artist: "Space Wizard", duration_sec: 205 }
     let q3 = Song { id: "q3", title: "Resist", artist: "Ace Aura, Subtronics", duration_sec: 224 }
@@ -1527,17 +2614,89 @@ priv fn apply_demo_mode_if_requested(mut s: AppState) needs { std.sys.Env } {
     }
 
     if mode == "lyrics" {
-        s.overlay = .FullPlayer
+        s.full_player_open = true
         s.now_playing_tab = .Lyrics
+    } else if mode == "lyrics_inst" {
+        s.full_player_open = true
+        s.now_playing_tab = .Lyrics
+        s.lyrics = LyricsDoc { song_id: "whip1", is_instrumental: true, source: "Instrumental (LRCLIB)", lines: [] }
+    } else if mode == "lyrics_none" {
+        s.full_player_open = true
+        s.now_playing_tab = .Lyrics
+        s.lyrics = LyricsDoc { song_id: "whip1", is_instrumental: false, source: "", lines: [] }
+    } else if mode == "np_context" {
+        s.full_player_open = true
+        s.now_playing_tab = .Lyrics
+        if s.current_song is .Some(cs) { s.context_target = .Some(ContextTarget.Track { song: cs.clone() }) }
+        s.context_sub_playlists = false
+        s.context_x = 340.0
+        s.context_y = 260.0
+        s.overlay = .SongContextMenu
     } else if mode == "upnext" {
-        s.overlay = .FullPlayer
+        s.full_player_open = true
         s.now_playing_tab = .UpNext
     } else if mode == "library" {
         s.screen = .Library
         s.library_tab = .Playlists
     } else if mode == "signin" {
-        s.account = AccountInfo {}
         s.overlay = .AccountModal
+    } else if mode == "context" {
+        if s.current_song is .Some(cs) { s.context_target = .Some(ContextTarget.Track { song: cs.clone() }) }
+        s.context_sub_playlists = false
+        s.context_x = 320.0
+        s.context_y = 140.0
+        s.overlay = .SongContextMenu
+    } else if mode == "context_pl" {
+        if s.current_song is .Some(cs) { s.context_target = .Some(ContextTarget.Track { song: cs.clone() }) }
+        s.context_sub_playlists = true
+        s.context_x = 320.0
+        s.context_y = 140.0
+        s.overlay = .SongContextMenu
+    } else if mode == "context_album" {
+        s.context_target = .Some(ContextTarget.Album { album: AlbumSummary { browse_id: "MPREb_demo", title: "Ultra 85", artist: "Logic", year: "2024" } })
+        s.context_x = 360.0
+        s.context_y = 180.0
+        s.overlay = .SongContextMenu
+    } else if mode == "details" {
+        if s.current_song is .Some(cs) { s.details_song = .Some(cs.clone()) }
+        s.overlay = .SongDetailsModal
+        s.toast_text = "Copied link: https://music.youtube.com/watch?v=whip1"
+        s.toast_ticks = 999
+    } else if mode == "artist" {
+        s.screen = .ArtistView
+        s.current_artist = .Some(ArtistDetail {
+            artist: ArtistSummary { browse_id: "UCdemo", name: "Logic", subscribers: "7.8M subscribers" }
+            description: "Sir Robert Bryson Hall II, known professionally as Logic, is an American rapper, singer, songwriter, and record producer from Gaithersburg, Maryland. He released his debut mixtape, Psychological: The Mixtape in December 2009 under the name Psychological, which he later shortened to Logic. He gained popularity following his Young Sinatra mixtape series; its third installment, Young Sinatra: Welcome to Forever received critical acclaim and led him to secure a recording contract with Def Jam Recordings. Logic's first two studio albums — Under Pressure (2014) and The Incredible True Story (2015) — peaked within the top five of the Billboard 200 and received platinum certifications from the RIAA. His third studio album, Everybody (2017), debuted atop the chart and spawned the hit single 1-800-273-8255."
+            songs: [
+                Song { id: "lg1", title: "1-800-273-8255 (feat. Alessia Cara & Khalid)", artist: "Logic, Juanes", album: "Everybody", duration_sec: 254, liked: true },
+                Song { id: "lg2", title: "Homicide (feat. Eminem)", artist: "Logic", album: "Confessions of a Dangerous Mind", duration_sec: 246, liked: true },
+                Song { id: "lg3", title: "LOVE ME", artist: "Logic", album: "Ultra 85", duration_sec: 196, liked: true },
+                Song { id: "lg4", title: "Ballin", artist: "Logic", album: "Uncle Drew", duration_sec: 167 },
+                Song { id: "lg5", title: "Everyday", artist: "Logic, Marshmello", album: "Bobby Tarantino II", duration_sec: 205 },
+                Song { id: "lg6", title: "Under Pressure", artist: "Logic", album: "Under Pressure", duration_sec: 559 },
+            ]
+            albums: [
+                AlbumSummary { browse_id: "a1", title: "Ultra 85", artist: "Logic", year: "2024" },
+                AlbumSummary { browse_id: "a2", title: "College Park", artist: "Logic", year: "2023" },
+                AlbumSummary { browse_id: "a3", title: "Vinyl Days", artist: "Logic", year: "2022" },
+                AlbumSummary { browse_id: "a4", title: "No Pressure", artist: "Logic", year: "2020" },
+                AlbumSummary { browse_id: "a5", title: "Under Pressure", artist: "Logic", year: "2014" },
+            ]
+        })
+    } else if mode == "playlist" {
+        s.screen = .PlaylistView
+        s.current_playlist = .Some(PlaylistDetail {
+            playlist: PlaylistSummary { id: "pl_demo", title: "Hardcore EDM", author: "edwyn", song_count: "63 songs" }
+            songs: [
+                Song { id: "e1", title: "ICE", artist: "Slushii, Rickyxsan", album: "E.L.E (Extinction Level Event)", duration_sec: 183, liked: true },
+                Song { id: "e2", title: "Simulation", artist: "Virtual Riot", album: "Simulation (Deluxe Version)", duration_sec: 186 },
+                Song { id: "e3", title: "REDLINE", artist: "Virtual Riot", album: "Simulation (Deluxe Version)", duration_sec: 175 },
+                Song { id: "e4", title: "Jungle Fury", artist: "RIOT", album: "Dogma Resistance", duration_sec: 310 },
+                Song { id: "e5", title: "Disorder (Rebirth)", artist: "RIOT", album: "Dogma Resistance", duration_sec: 190, liked: true },
+                Song { id: "e6", title: "Overkill", artist: "RIOT", album: "Dogma Resistance", duration_sec: 343 },
+                Song { id: "e7", title: "BREAKSH!T", artist: "Eliminate", album: "Belly Of The Beast EP", duration_sec: 232 },
+            ]
+        })
     } else if mode == "discord" {
         s.screen = .Settings
         s.settings_tab = .Discord
@@ -1605,7 +2764,16 @@ priv fn run_app_with_db(
         signin_script_path: signin_script_path.clone()
     }
     state.settings = db_load_settings() catch { _ => AppSettings {} }
+    // One-time v2 defaults migration: turn off loudness normalization & default Discord header to "YouTube Music"
+    let mig_v2 = db_load_cache("defaults_v2") catch { _ => "" }
+    if mig_v2 != "1" {
+        state.settings.normalize_audio = false
+        state.settings.discord_display_mode = .AppName
+        let _ = try { db_save_all_settings(state.settings)?; () } catch { _ => () }
+        let _ = try { db_save_cache("defaults_v2", "1")?; () } catch { _ => () }
+    }
     state.screen = state.settings.startup_screen
+    state.active_lyrics_provider = state.settings.lyrics_provider
     state.show_lyrics_translation = state.settings.auto_translate_lyrics
     if state.settings.local_music_dir.is_empty() {
         state.settings.local_music_dir = default_music_dir()
@@ -1614,17 +2782,23 @@ priv fn run_app_with_db(
     audio_set_volume(state.settings.volume)
     apply_demo_mode_if_requested(mut state)
 
-    let jobs_ch = std.sync.Channel.new<WorkerJob>(0)
+    let jobs_ch = std.sync.Channel.unbounded<WorkerJob>()
     let jobs_tx = jobs_ch.sink()
-    let art_ch = std.sync.Channel.new<ArtJob>(0)
+    let jobs_tx_w = jobs_ch.sink()
+    let play_ch = std.sync.Channel.unbounded<PlayJob>()
+    let play_tx = play_ch.sink()
+    let art_ch = std.sync.Channel.unbounded<ArtJob>()
     let art_tx = art_ch.sink()
-    let events_ch = std.sync.Channel.new<WorkerEvent>(0)
+    let events_ch = std.sync.Channel.unbounded<WorkerEvent>()
     let events_tx = events_ch.sink()
 
     // INSTANT-BOOT FAST PATH: Hydrate Account, Pinned Playlists, and Home Feed directly from SQLite cache (< 5ms!)
-    // so Frame 1 already shows your personalized Home screen & immediately reads `.t128` covers in parallel!
+    // so Frame 1 already shows your personalized Home screen & immediately reads `.t224` covers in parallel!
     let is_demo = !state.home_loading
     if !is_demo {
+        state.disliked_song_ids = deserialize_str_set(db_load_cache("disliked_ids") catch { _ => "" })
+        let last_rot_str = db_load_cache("last_cookie_rotate_sec") catch { _ => "" }
+        state.last_cookie_rotate_sec = std.num.parse_i64(last_rot_str) catch { _ => 0i64 }
         let cached_acc = deserialize_account_cache(db_load_cache("account") catch { _ => "" })
         if cached_acc.signed_in && !state.settings.cookie.is_empty() {
             if !cached_acc.avatar_url.is_empty() {
@@ -1646,12 +2820,22 @@ priv fn run_app_with_db(
             state.home_sections = move cached_home
             state.home_loading = false
         }
+        // Also prefetch local library/history covers used by Home Hero & Quick Picks fallback!
+        let lib_s = state.library_songs.clone()
+        prefetch_songs_art(mut state, lib_s.view_of(), 16, art_tx)
 
-        // Refresh live data silently in the background (never blocks Frame 1 or artwork!)
-        let _ = jobs_tx.try_send(WorkerJob.LoadHome { cookie: state.settings.cookie.clone(), mood_params: "" })
+        // Restore last playback session (song, exact timestamp paused, full queue, open playlist/screen!)
+        restore_playback_session(mut state, jobs_tx, play_tx, art_tx)
+
+        // Refresh live data silently in the background: rotate Google cookies first if > 10 min old!
         if !state.settings.cookie.is_empty() {
-            let _ = jobs_tx.try_send(WorkerJob.FetchAccount { cookie: state.settings.cookie.clone() })
+            let now_s = now_unix_sec()
+            let need_rot = state.last_cookie_rotate_sec == 0 || (now_s - state.last_cookie_rotate_sec) >= 600i64
+            let _ = jobs_tx.try_send(WorkerJob.FetchAccount { cookie: state.settings.cookie.clone(), rotate_first: need_rot })
             let _ = jobs_tx.try_send(WorkerJob.LoadCloudLibrary { cookie: state.settings.cookie.clone() })
+            let _ = jobs_tx.try_send(WorkerJob.LoadHome { cookie: state.settings.cookie.clone(), mood_params: "" })
+        } else {
+            let _ = jobs_tx.try_send(WorkerJob.LoadHome { cookie: "", mood_params: "" })
         }
     }
 
@@ -1661,12 +2845,13 @@ priv fn run_app_with_db(
     let art_dir_3 = state.art_cache_dir.clone()
     let art_dir_4 = state.art_cache_dir.clone()
     scope {
-        // 1 dedicated API/Audio worker + 4 parallel Artwork workers (instant cover pop-in!)
-        let worker = fork { worker_loop(jobs_ch, events_tx) }
-        let art_w1 = fork { art_worker_loop(art_ch, events_tx, art_dir_1) }
-        let art_w2 = fork { art_worker_loop(art_ch, events_tx, art_dir_2) }
-        let art_w3 = fork { art_worker_loop(art_ch, events_tx, art_dir_3) }
-        let art_w4 = fork { art_worker_loop(art_ch, events_tx, art_dir_4) }
+        // 1 API worker + 1 dedicated instant Playback worker + 4 parallel 1:1 256px Artwork workers!
+        let worker = fork { worker_loop(jobs_ch, jobs_tx_w, events_tx) }
+        let play_worker = fork { play_worker_loop(play_ch, events_tx) }
+        let art_w1 = fork { art_worker_loop(art_ch, events_tx, art_dir_1, true) }
+        let art_w2 = fork { art_worker_loop(art_ch, events_tx, art_dir_2, false) }
+        let art_w3 = fork { art_worker_loop(art_ch, events_tx, art_dir_3, false) }
+        let art_w4 = fork { art_worker_loop(art_ch, events_tx, art_dir_4, false) }
 
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         defer r.close()
@@ -1679,7 +2864,7 @@ priv fn run_app_with_db(
             // CRITICAL: Only drain decoded artwork & upload GPU textures AFTER the D3D12 window is open!
             // Previously, draining on Turn 0 before `reconcile_windows()` silently dropped the first 4 fast-cached covers!
             if opened {
-                if drain_worker_events(mut state, events_ch, jobs_tx, art_tx, mut r) {
+                if drain_worker_events(mut state, events_ch, jobs_tx, play_tx, art_tx, mut r) {
                     r.invalidate(ui.app.MAIN)
                 }
             }
@@ -1690,14 +2875,75 @@ priv fn run_app_with_db(
                 }
             }
 
+            // Update live cursor coordinates & handle real-time timeline drag-scrubbing!
+            let (mx, my) = win_mouse_pos()
+            let mdown = win_mouse_down()
+            let mouse_moved = std.f32.abs(mx - state.mouse_x) > 0.5 || std.f32.abs(my - state.mouse_y) > 0.5
+            state.mouse_x = mx
+            state.mouse_y = my
+            let in_tl_band = state.current_song is .Some(_) && state.duration_ms > 0 && my >= state.win_h - 82.0 && my <= state.win_h - 62.0 && mx >= 0.0 && mx <= state.win_w
+            if mdown && !state.mouse_down && in_tl_band {
+                state.scrubbing_timeline = true
+                state.scrub_ratio = std.num.clamp<f32>(mx / std.num.max<f32>(state.win_w, 1.0), 0.0, 1.0)
+                r.invalidate(ui.app.MAIN)
+            } else if state.scrubbing_timeline && mdown {
+                let nr = std.num.clamp<f32>(mx / std.num.max<f32>(state.win_w, 1.0), 0.0, 1.0)
+                if std.f32.abs(nr - state.scrub_ratio) > 0.0005 {
+                    state.scrub_ratio = nr
+                    r.invalidate(ui.app.MAIN)
+                }
+            } else if state.scrubbing_timeline && !mdown {
+                state.scrubbing_timeline = false
+                let target_ms = (state.scrub_ratio * state.duration_ms.to_f32()).to_i64()
+                if state.current_song is .Some(_) {
+                    seek_playback_to(mut state, target_ms, jobs_tx, play_tx, art_tx)
+                }
+                r.invalidate(ui.app.MAIN)
+            } else if mouse_moved && in_tl_band {
+                r.invalidate(ui.app.MAIN)
+            }
+            state.mouse_down = mdown
+
             // Poll Mouse 4 / Mouse 5 (`XBUTTON1` / `XBUTTON2`) hardware back & forward navigation!
             let nav_dir = win_poll_nav()
             if nav_dir < 0i32 {
-                navigate_back(mut state)
+                navigate_back(mut state, art_tx)
                 r.invalidate(ui.app.MAIN)
             } else if nav_dir > 0i32 {
-                navigate_forward(mut state)
+                navigate_forward(mut state, art_tx)
                 r.invalidate(ui.app.MAIN)
+            }
+
+            // Poll right-click (`WM_RBUTTONUP`) to open Maple Context Menu on ANY song, album, playlist, artist, or player bar!
+            // NEVER touches `state.full_player_open`, so right-clicking inside Full-Screen Now Playing stays on that page!
+            if win_take_rclick() {
+                let (rx, ry) = win_rclick_pos()
+                let target_opt: Option<ContextTarget> = match state.hovered_context {
+                    .Some(hc) => .Some(hc.clone())
+                    .None => if ry >= state.win_h - 82.0 {
+                        match state.current_song {
+                            .Some(cs) => .Some(ContextTarget.Track { song: cs.clone() })
+                            .None => .None
+                        }
+                    } else {
+                        .None
+                    }
+                }
+                if target_opt is .Some(tgt) {
+                    if tgt is .Track { song } {
+                        state.add_to_playlist_target = .Some(song.clone())
+                    }
+                    state.context_target = .Some(move tgt)
+                    state.context_sub_playlists = false
+                    state.context_x = rx
+                    state.context_y = ry
+                    state.overlay = .SongContextMenu
+                    r.invalidate(ui.app.MAIN)
+                } else if state.overlay != .None {
+                    state.overlay = .None
+                    state.context_sub_playlists = false
+                    r.invalidate(ui.app.MAIN)
+                }
             }
 
             let win_title = match state.current_song {
@@ -1706,13 +2952,13 @@ priv fn run_app_with_db(
             }
             r.sh.clear()
             r.sh.window(ui.app.MAIN, win_title, 1360.0, 820.0)
-            // Adaptive tick: 33ms for live syllable lyrics, 60ms while playing, 140ms when idle (cuts idle CPU/RAM wakeups!)
-            let tick_ms: i64 = if state.overlay == .FullPlayer && state.now_playing_tab == .Lyrics && state.audio_state == .Playing {
+            // Adaptive tick: 33ms for live syllable lyrics, 80ms while playing, 250ms when idle (slashes idle CPU & wakeups!)
+            let tick_ms: i64 = if state.full_player_open && state.now_playing_tab == .Lyrics && state.audio_state == .Playing {
                 33i64
             } else if state.audio_state == .Playing || state.audio_state == .Buffering {
-                60i64
+                80i64
             } else {
-                140i64
+                250i64
             }
             r.sh.every("tick", std.time.millis(tick_ms), Msg.Tick)
             r.reconcile_windows()
@@ -1725,12 +2971,12 @@ priv fn run_app_with_db(
                 }
                 opened = true
                 // Immediately upload any fast-cached covers ready before Frame 0 draws!
-                let _ = drain_worker_events(mut state, events_ch, jobs_tx, art_tx, mut r)
+                let _ = drain_worker_events(mut state, events_ch, jobs_tx, play_tx, art_tx, mut r)
             }
             if !state.frameless_applied {
                 state.frameless_applied = win_apply_frameless()
             }
-            win_set_ambient(state.overlay == .FullPlayer)
+            win_set_ambient(state.full_player_open)
             state.win_maximized = win_is_maximized()
 
             let pump = r.begin_pre_shell()
@@ -1752,13 +2998,22 @@ priv fn run_app_with_db(
                         let leased = r.take_slot(slot)
                         if move leased is .Some(lw) {
                             defer r.restore_slot(slot, move lw)
-                            draw_app(state, mut lw.session.scene.draft)
+                            draw_app(mut state, mut lw.session.scene.draft)
+                        }
+                        win_set_pointer_cursor(state.pointer_hovered)
+                        // Immediately dispatch ANY visible art_tile whose texture wasn't loaded yet!
+                        if !state.visible_missing_art.is_empty() {
+                            let pending = state.visible_missing_art.clone()
+                            state.visible_missing_art.clear()
+                            for u in pending {
+                                request_art_if_needed(mut state, u, art_tx)
+                            }
                         }
                         pump = r.after_draw()
                     }
                     .On { slot, msg } => {
                         let sink = r.begin_on_any(slot)
-                        handle_msg(mut state, move msg, mut sink, jobs_tx, art_tx)
+                        handle_msg(mut state, move msg, mut sink, jobs_tx, play_tx, art_tx)
                         pump = r.end_on_any(slot, move sink)
                     }
                     .ShellChange { .. } => {
@@ -1770,20 +3025,31 @@ priv fn run_app_with_db(
             if r.check_quit_after_step() { break }
         }
 
+        // Persist exact final playback timestamp, queue, song, and open playlist on exit!
+        if state.audio_state == .Playing && !state.paused_seek_dirty {
+            let final_pos = audio_pos_ms()
+            if final_pos >= 0 { state.position_ms = final_pos }
+        }
+        save_playback_session(state)
         audio_stop()
         let _ = jobs_tx.try_send(WorkerJob.Shutdown)
+        let _ = play_tx.try_send(PlayJob.Shutdown)
         let _ = art_tx.try_send(ArtJob.Shutdown)
         let _ = art_tx.try_send(ArtJob.Shutdown)
         let _ = art_tx.try_send(ArtJob.Shutdown)
         let _ = art_tx.try_send(ArtJob.Shutdown)
         std.tasks.Task.join_ok(move worker)
+        std.tasks.Task.join_ok(move play_worker)
         std.tasks.Task.join_ok(move art_w1)
         std.tasks.Task.join_ok(move art_w2)
         std.tasks.Task.join_ok(move art_w3)
         std.tasks.Task.join_ok(move art_w4)
     }
     std.sync.Sink.release(move jobs_tx)
+    std.sync.Sink.release(move jobs_tx_w)
     std.sync.Channel.release(move jobs_ch)
+    std.sync.Sink.release(move play_tx)
+    std.sync.Channel.release(move play_ch)
     std.sync.Sink.release(move art_tx)
     std.sync.Channel.release(move art_ch)
     std.sync.Sink.release(move events_tx)

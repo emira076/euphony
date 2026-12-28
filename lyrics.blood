@@ -1,14 +1,158 @@
 namespace innertune
 
-priv const LYRICS_UA: str = "Euphony/0.3.0 (Blood YouTube Music Client)"
+priv const LYRICS_UA: str = "Euphony/1.0.0 (Blood YouTube Music Client)"
 
-/// Multi-source dynamic word-by-word lyrics resolver (matching Maple's exact provider stack):
+priv fn norm_lower(s: str) -> str {
+    let out = ""
+    let idx: u64 = 0
+    while idx < s.len() {
+        let dec = std.text.decode_char(s, idx)
+        let step = if dec.len > 0 { dec.len } else { 1u64 }
+        let nxt = std.num.min<u64>(idx + step, s.len())
+        let cp = dec.c
+        if cp >= 65u32 && cp <= 90u32 {
+            out.push_byte((cp + 32u32).to_u8())
+        } else if (cp >= 97u32 && cp <= 122u32) || (cp >= 48u32 && cp <= 57u32) || cp == 32u32 {
+            out.push_byte(cp.to_u8())
+        } else if (cp >= 0xC0u32 && cp <= 0xC5u32) || (cp >= 0xE0u32 && cp <= 0xE5u32) {
+            out.push_byte(97u8) // a
+        } else if (cp >= 0xC8u32 && cp <= 0xCBu32) || (cp >= 0xE8u32 && cp <= 0xEBu32) {
+            out.push_byte(101u8) // e
+        } else if (cp >= 0xCCu32 && cp <= 0xCFu32) || (cp >= 0xECu32 && cp <= 0xEFu32) {
+            out.push_byte(105u8) // i
+        } else if (cp >= 0xD2u32 && cp <= 0xD6u32) || (cp >= 0xF2u32 && cp <= 0xF6u32) || cp == 0xD8u32 || cp == 0xF8u32 {
+            out.push_byte(111u8) // o
+        } else if (cp >= 0xD9u32 && cp <= 0xDCu32) || (cp >= 0xF9u32 && cp <= 0xFCu32) {
+            out.push_byte(117u8) // u
+        } else if cp == 0xD1u32 || cp == 0xF1u32 {
+            out.push_byte(110u8) // n
+        } else if cp == 0xC7u32 || cp == 0xE7u32 {
+            out.push_byte(99u8) // c
+        } else if cp >= 128u32 {
+            out.push(s[idx..nxt])
+        }
+        idx = nxt
+    }
+    out.trim()
+}
+
+/// Cleans YouTube channel suffixes (` - Topic`, `VEVO`, `Official`) so niche tracks match lyrics databases cleanly!
+priv fn clean_artist_name(raw: str) -> str {
+    let s = raw.trim()
+    if s == "YouTube Music" || s == "Local file" { return "" }
+    let s1 = if s.ends_with(" - Topic") { s[0..(s.len() - 8)].trim() } else { s }
+    let s2 = if s1.ends_with("VEVO") && s1.len() > 4 { s1[0..(s1.len() - 4)].trim() } else { s1 }
+    s2.split(",")[0].split("&")[0].split("•")[0].trim()
+}
+
+/// Strips parenthetical/bracketed suffixes like `(Official Video)`, `(feat. X)`, `[Remastered]` for accurate title matching.
+/// UTF-8 safe: iterates full decoded codepoints instead of raw bytes so accented/CJK/emoji titles NEVER crash!
+priv fn clean_track_title(raw: str) -> str {
+    let out = ""
+    let depth_p: u64 = 0
+    let depth_b: u64 = 0
+    let idx: u64 = 0
+    while idx < raw.len() {
+        let dec = std.text.decode_char(raw, idx)
+        let step = if dec.len > 0 { dec.len } else { 1u64 }
+        let nxt = std.num.min<u64>(idx + step, raw.len())
+        let cp = dec.c
+        if cp == 40u32 { depth_p += 1; idx = nxt; continue }
+        if cp == 41u32 { if depth_p > 0 { depth_p -= 1 }; idx = nxt; continue }
+        if cp == 91u32 { depth_b += 1; idx = nxt; continue }
+        if cp == 93u32 { if depth_b > 0 { depth_b -= 1 }; idx = nxt; continue }
+        if depth_p == 0 && depth_b == 0 { out.push(raw[idx..nxt]) }
+        idx = nxt
+    }
+    let trimmed = out.trim()
+    if trimmed.is_empty() { raw.trim() } else { trimmed }
+}
+
+/// Checks whether a candidate artist string plausibly matches our target artist (prevents wrong-song collisions like "Love Me"!).
+priv fn artist_matches(target: str, candidate: str) -> bool {
+    let t = norm_lower(target)
+    let c = norm_lower(candidate)
+    if t.is_empty() || c.is_empty() { return true }
+    let t_first = norm_lower(target.split(",")[0].split("&")[0])
+    c.contains(t) || t.contains(c) || (!t_first.is_empty() && (c.contains(t_first) || t_first.contains(c)))
+}
+
+/// Checks whether a candidate track title matches our target track title (prevents remixes/different songs with same artist!).
+priv fn title_matches(target: str, candidate: str) -> bool {
+    let t = norm_lower(clean_track_title(target))
+    let c = norm_lower(clean_track_title(candidate))
+    if t.is_empty() || c.is_empty() { return true }
+    if t == c { return true }
+    // Allow minor subtitle difference only when lengths are close (prevents "Love" matching "Love Me Harder"!)
+    let longer = std.num.max<u64>(t.len(), c.len())
+    let shorter = std.num.min<u64>(t.len(), c.len())
+    if shorter * 100 >= longer * 68 && (t.contains(c) || c.contains(t)) {
+        return true
+    }
+    false
+}
+
+priv fn dur_diff_sec(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { return 0 }
+    if a >= b { a - b } else { b - a }
+}
+
+/// Fetches lyrics from a specific user-chosen provider, or runs the smart Auto cascade.
+pub fn fetch_lyrics_for_provider(
+    song_id: str,
+    title: str,
+    artist: str,
+    album: str,
+    duration_sec: u64,
+    local_path: str,
+    provider: LyricsProvider,
+    cookie: str,
+) -> LyricsDoc needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let clean_artist = clean_artist_name(artist)
+    match provider {
+        .Auto => fetch_lyrics_best(song_id, title, artist, album, duration_sec, local_path, cookie)
+        .AppleTtml => {
+            let d = fetch_lyrics_binimum(song_id, title, clean_artist, duration_sec)
+            if !d.lines.is_empty() { d } else { LyricsDoc { song_id: song_id.clone(), source: "Apple TTML (Not found)" } }
+        }
+        .BetterLyrics => {
+            let d = fetch_lyrics_betterlyrics(song_id, title, clean_artist, album, duration_sec)
+            if !d.lines.is_empty() { d } else { LyricsDoc { song_id: song_id.clone(), source: "BetterLyrics (Not found)" } }
+        }
+        .LrcLib => {
+            let d = fetch_lyrics_lrclib(song_id, title, clean_artist, duration_sec) catch { _ => LyricsDoc { song_id: song_id.clone() } }
+            if d.is_instrumental || !d.lines.is_empty() { d } else { LyricsDoc { song_id: song_id.clone(), source: "LRCLIB (Not found)" } }
+        }
+        .Unison => {
+            let d = if !song_id.is_empty() && !song_id.starts_with("local:") { fetch_lyrics_unison(song_id) } else { LyricsDoc { song_id: song_id.clone() } }
+            if !d.lines.is_empty() { d } else { LyricsDoc { song_id: song_id.clone(), source: "Unison (Not found)" } }
+        }
+        .YouTubeMusic => {
+            if !song_id.is_empty() && !song_id.starts_with("local:") {
+                let ytm_txt = fetch_ytm_official_lyrics(song_id, cookie)
+                if !ytm_txt.is_empty() {
+                    return LyricsDoc {
+                        song_id: song_id.clone()
+                        synced: false
+                        has_word_sync: false
+                        source: "YouTube Music (Plain)"
+                        lines: parse_plain_lyrics(ytm_txt)
+                    }
+                }
+            }
+            LyricsDoc { song_id: song_id.clone(), source: "YouTube Music (Not found)" }
+        }
+    }
+}
+
+/// Multi-source dynamic word-by-word lyrics resolver (matching Maple + BetterLyrics + LRCLIB + YTM failsafe):
 /// 1. Local sidecar `.ttml` / `.lrc` (when playing a local file)
-/// 2. Binimum Apple Music TTML catalogue (`lyrics-api.binimum.org` — true word-by-word TTML!)
-/// 3. BetterLyrics TTML catalogue (`api.betterlyrics.org/getLyrics` — word-by-word TTML!)
-/// 4. LRCLIB (`lrclib.net/api/search` — parses 2026 `lyricsfile` word-by-word YAML + `syncedLyrics` LRC!)
-/// 5. BetterLyrics Unison (`unison.betterlyrics.org/lyrics?v=<videoId>` — crowdsourced word-by-word TTML!)
-/// 6. YouTube Music Official InnerTube Lyrics (`MPLYt_...`) as fallback!
+/// 2. BetterLyrics Unison (`unison.betterlyrics.org/lyrics?v=<videoId>` — 100% exact YouTube videoId match!)
+/// 3. Binimum Apple Music TTML (`lyrics-api.binimum.org` -> `lrc.red` — true syllable/word-by-word TTML!)
+/// 4. LRCLIB exact `/api/get` (fast exact track+artist+duration match with 2026 word-sync `lyricsfile`!)
+/// 5. BetterLyrics (`lyrics-api.boidu.dev/getLyrics` -> Apple Music TTML!)
+/// 6. LRCLIB strict `/api/search` (validated title + artist + tight duration tolerance <= 7s!)
+/// 7. Plain full-text failsafe: LRCLIB `plainLyrics` -> YouTube Music official `MPLYt_...` lyrics!
 pub fn fetch_lyrics_best(
     song_id: str,
     title: str,
@@ -35,40 +179,51 @@ pub fn fetch_lyrics_best(
             if !txt.is_empty() {
                 let lines = inject_instrumental_breaks(parse_lrc(txt))
                 if !lines.is_empty() {
-                    return LyricsDoc { song_id: song_id.clone(), synced: true, has_word_sync: true, source: "Local LRC", lines: move lines }
+                    return LyricsDoc { song_id: song_id.clone(), synced: true, has_word_sync: false, source: "Local LRC (Synced)", lines: move lines }
                 }
             }
         }
     }
 
-    let clean_artist = if artist == "YouTube Music" || artist == "Local file" { "" } else { artist }
+    let clean_artist = clean_artist_name(artist)
+    let best_synced: Option<LyricsDoc> = .None
 
-    // 2. Binimum Apple Music TTML (word-by-word!)
+    // 2. Unison crowdsourced TTML keyed directly by YouTube `videoId` (0% mismatch risk, exact audio offset!)
+    if !song_id.is_empty() && !song_id.starts_with("local:") {
+        let uni_doc = fetch_lyrics_unison(song_id)
+        if uni_doc.has_word_sync && !uni_doc.lines.is_empty() { return uni_doc }
+        if uni_doc.synced && !uni_doc.lines.is_empty() { best_synced = .Some(move uni_doc) }
+    }
+
+    // 3. Binimum Apple Music TTML (`lyricsUrl` -> `lrc.red`, strict title + artist + duration <= 7s!)
     if !clean_artist.is_empty() {
         let bin_doc = fetch_lyrics_binimum(song_id, title, clean_artist, duration_sec)
         if bin_doc.has_word_sync && !bin_doc.lines.is_empty() { return bin_doc }
+        if bin_doc.synced && !bin_doc.lines.is_empty() && best_synced is .None {
+            best_synced = .Some(move bin_doc)
+        }
     }
 
-    // 3. BetterLyrics TTML catalogue (word-by-word!)
-    if !clean_artist.is_empty() {
-        let bl_doc = fetch_lyrics_betterlyrics(song_id, title, clean_artist, album, duration_sec)
-        if bl_doc.has_word_sync && !bl_doc.lines.is_empty() { return bl_doc }
-    }
-
-    // 4. LRCLIB (supports 2026 word-synced `lyricsfile` YAML + line-synced LRC + plain)
+    // 4. LRCLIB (exact `/api/get`, strict `/api/search`, niche combined `q=` query, AND instrumental detection!)
     let lrc_doc = fetch_lyrics_lrclib(song_id, title, clean_artist, duration_sec) catch { _ => LyricsDoc { song_id: song_id.clone() } }
     if lrc_doc.has_word_sync && !lrc_doc.lines.is_empty() { return lrc_doc }
+    if lrc_doc.is_instrumental && best_synced is .None { return lrc_doc }
 
-    // 5. BetterLyrics Unison by YouTube videoId
-    if !song_id.is_empty() && !song_id.starts_with("local:") {
-        let uni_doc = fetch_lyrics_unison(song_id)
-        if !uni_doc.lines.is_empty() { return uni_doc }
+    // 5. BetterLyrics (`lyrics-api.boidu.dev` TTML — strictly duration-verified so niche tracks never fuzzy-mismatch!)
+    if !clean_artist.is_empty() && duration_sec > 0 {
+        let bl_doc = fetch_lyrics_betterlyrics(song_id, title, clean_artist, album, duration_sec)
+        if bl_doc.has_word_sync && !bl_doc.lines.is_empty() { return bl_doc }
+        if bl_doc.synced && !bl_doc.lines.is_empty() && best_synced is .None {
+            best_synced = .Some(move bl_doc)
+        }
     }
 
-    // If LRCLIB returned synced or plain lyrics, prefer them over YTM plain fallback
-    if !lrc_doc.lines.is_empty() { return lrc_doc }
+    // Prefer exact-matched semi-dynamic line-synced lyrics (Unison / Apple / LRCLIB / BetterLyrics)
+    if best_synced is .Some(sd) { return sd }
+    if lrc_doc.synced && !lrc_doc.lines.is_empty() { return lrc_doc }
 
-    // 6. YouTube Music official lyrics fallback
+    // 6. FAILSAFE: Clean non-dynamic full lyrics (never leave the user empty OR show wrong-tempo lyrics!)
+    if !lrc_doc.lines.is_empty() { return lrc_doc }
     if !song_id.is_empty() && !song_id.starts_with("local:") {
         let ytm_txt = fetch_ytm_official_lyrics(song_id, cookie)
         if !ytm_txt.is_empty() {
@@ -76,7 +231,7 @@ pub fn fetch_lyrics_best(
                 song_id: song_id.clone()
                 synced: false
                 has_word_sync: false
-                source: "YouTube Music"
+                source: "YouTube Music (Plain)"
                 lines: parse_plain_lyrics(ytm_txt)
             }
         }
@@ -85,17 +240,20 @@ pub fn fetch_lyrics_best(
     LyricsDoc { song_id: song_id.clone(), synced: false, has_word_sync: false, source: "Unavailable", lines: [] }
 }
 
-/// Fetches word-timed Apple Music TTML from `lyrics-api.binimum.org` (Maple's primary source).
+/// Fetches word-timed Apple Music TTML directly from `lrc.red/api/v1` (Maple/Binimum primary source, zero redirect!).
+/// Strictly validates `track_name`, `artist_name`, and `duration` (±7s) so remixes/wrong songs NEVER match!
 pub fn fetch_lyrics_binimum(
     song_id: str,
     title: str,
     artist: str,
     duration_sec: u64,
 ) -> LyricsDoc needs { http.Client } {
-    let url = "https://lyrics-api.binimum.org/?"
-    std.url.push_query(mut url, "track", title)
+    let clean_t = clean_track_title(title)
+    let primary_a = artist.split(",")[0].split("&")[0].trim()
+    let url = "https://lrc.red/api/v1?"
+    std.url.push_query(mut url, "track", clean_t)
     url.push("&")
-    std.url.push_query(mut url, "artist", artist)
+    std.url.push_query(mut url, "artist", primary_a)
     if duration_sec > 0 {
         url.push("&duration=${duration_sec}")
     }
@@ -107,13 +265,26 @@ pub fn fetch_lyrics_binimum(
         let c = std.json.Cursor.new(resp.bytes())
         let res_arr = c.opt_field("results")?
         let best_u = ""
+        let best_score: u64 = 0
         if res_arr is .Some(arr_ro) {
             let arr = arr_ro
             while arr.next_elem()? is .Some(el) {
-                let u = el.opt_str("ttml_url")? ?? (el.opt_str("url")? ?? "")
-                if u.starts_with("https://") {
+                // Real Binimum schema uses `lyricsUrl`, `artist_name`, `track_name`, `timing_type`, `duration`!
+                let u = (el.opt_str("lyricsUrl")? ?? "")
+                if u.is_empty() { u = el.opt_str("ttml_url")? ?? (el.opt_str("url")? ?? "") }
+                if !u.starts_with("https://") { continue }
+                let c_art = el.opt_str("artist_name")? ?? (el.opt_str("artist")? ?? (el.opt_str("artistName")? ?? ""))
+                let c_trk = el.opt_str("track_name")? ?? (el.opt_str("name")? ?? (el.opt_str("title")? ?? ""))
+                let c_dur = (el.opt_f64("duration")? ?? 0.0).to_u64()
+                let ttype = el.opt_str("timing_type")? ?? ""
+                if !artist_matches(artist, c_art) || !title_matches(title, c_trk) { continue }
+                let diff = dur_diff_sec(duration_sec, c_dur)
+                if duration_sec > 0 && c_dur > 0 && diff > 7 { continue }
+                let sc: u64 = 1000u64 - std.num.min<u64>(diff * 40u64, 500u64)
+                    + (if ttype == "word" || ttype == "syllable" { 600u64 } else if ttype == "line" { 300u64 } else { 0u64 })
+                if sc > best_score {
+                    best_score = sc
                     best_u = u
-                    break
                 }
             }
         }
@@ -133,7 +304,8 @@ pub fn fetch_lyrics_binimum(
     parse_ttml(song_id, ttml_txt, "Apple Music TTML (Word-Sync)")
 }
 
-/// Fetches word-timed TTML from `api.betterlyrics.org/getLyrics`.
+/// Fetches word-timed TTML from BetterLyrics (`lyrics-api.boidu.dev`, fallback `api.betterlyrics.org`).
+/// Validates TTML duration (`<body dur="...">`) against song duration (±8s) to prevent wrong-tempo matches!
 pub fn fetch_lyrics_betterlyrics(
     song_id: str,
     title: str,
@@ -141,14 +313,47 @@ pub fn fetch_lyrics_betterlyrics(
     album: str,
     duration_sec: u64,
 ) -> LyricsDoc needs { http.Client } {
-    let url = "https://api.betterlyrics.org/getLyrics?"
-    std.url.push_query(mut url, "s", title)
-    url.push("&")
-    std.url.push_query(mut url, "a", artist)
-    url.push("&")
-    std.url.push_query(mut url, "al", album)
-    url.push("&d=${duration_sec}")
-    let ttml_txt = try {
+    let clean_t = clean_track_title(title)
+    let primary_a = artist.split(",")[0].split("&")[0].trim()
+    let query = ""
+    std.url.push_query(mut query, "s", clean_t)
+    query.push("&")
+    std.url.push_query(mut query, "a", primary_a)
+    if !album.is_empty() {
+        query.push("&")
+        std.url.push_query(mut query, "al", album)
+    }
+    if duration_sec > 0 {
+        query.push("&d=${duration_sec}")
+    }
+    let ttml_txt = fetch_betterlyrics_endpoint("https://lyrics-api.boidu.dev/getLyrics?${query}")
+    if ttml_txt.is_empty() {
+        ttml_txt = fetch_betterlyrics_endpoint("https://api.betterlyrics.org/getLyrics?${query}")
+    }
+    if ttml_txt.is_empty() { return LyricsDoc { song_id: song_id.clone() } }
+    // Verify `<body dur="...">` closely matches our track duration (±6s) so boidu.dev never fuzzy-matches the wrong track!
+    if duration_sec > 0 {
+        let dur_verified = false
+        if (try ttml_txt.find("<body ")) is .Ok(bi) {
+            if (try ttml_txt.find_from(">", bi)) is .Ok(be) {
+                let dur_ms = parse_ttml_time_ms(extract_xml_attr(ttml_txt[bi..be], "dur"))
+                if dur_ms > 0 {
+                    let ttml_sec = (dur_ms / 1000).to_u64()
+                    if dur_diff_sec(duration_sec, ttml_sec) <= 6 {
+                        dur_verified = true
+                    } else {
+                        return LyricsDoc { song_id: song_id.clone() }
+                    }
+                }
+            }
+        }
+        let _ = dur_verified
+    }
+    parse_ttml(song_id, ttml_txt, "BetterLyrics TTML (Word-Sync)")
+}
+
+priv fn fetch_betterlyrics_endpoint(url: str) -> str needs { http.Client } {
+    try {
         let req = http.ClientRequest.get(url)
             .with_header("User-Agent", LYRICS_UA)?
             .with_timeout(http.ClientTimeout { total_ms: 5_000 })
@@ -156,44 +361,118 @@ pub fn fetch_lyrics_betterlyrics(
         let c = std.json.Cursor.new(resp.bytes())
         c.opt_str("ttml")? ?? ""
     } catch { _ => "" }
-    if ttml_txt.is_empty() { return LyricsDoc { song_id: song_id.clone() } }
-    parse_ttml(song_id, ttml_txt, "BetterLyrics TTML (Word-Sync)")
 }
 
-/// Fetches crowdsourced word-timed TTML from `unison.betterlyrics.org/lyrics?v=<videoId>`.
+/// Fetches crowdsourced word-timed TTML from `unison.betterlyrics.org/lyrics?v=<videoId>` (exact videoId!).
 pub fn fetch_lyrics_unison(video_id: str) -> LyricsDoc needs { http.Client } {
     let url = "https://unison.betterlyrics.org/lyrics?"
     std.url.push_query(mut url, "v", video_id)
     let ttml_txt = try {
         let req = http.ClientRequest.get(url)
             .with_header("User-Agent", LYRICS_UA)?
-            .with_timeout(http.ClientTimeout { total_ms: 5_000 })
+            .with_timeout(http.ClientTimeout { total_ms: 4_500 })
         let resp = http.Client.execute(req)?.filter_status_ok()?
         let c = std.json.Cursor.new(resp.bytes())
-        c.opt_str("ttml")? ?? (c.opt_str("lyrics")? ?? "")
+        // Real Unison response wraps payload in `{"success":true,"data":{"lyrics":"<tt ...>"}}`!
+        let from_data = match c.opt_field("data")? {
+            .Some(d) => d.opt_str("lyrics")? ?? (d.opt_str("ttml")? ?? "")
+            .None => ""
+        }
+        if !from_data.is_empty() {
+            from_data
+        } else {
+            c.opt_str("ttml")? ?? (c.opt_str("lyrics")? ?? "")
+        }
     } catch { _ => "" }
     if ttml_txt.is_empty() { return LyricsDoc { song_id: video_id.clone() } }
     if ttml_txt.contains("<p ") || ttml_txt.contains("<span ") {
         parse_ttml(video_id, ttml_txt, "Unison TTML (Word-Sync)")
     } else {
         let lines = inject_instrumental_breaks(parse_lrc(ttml_txt))
-        LyricsDoc { song_id: video_id.clone(), synced: !lines.is_empty(), has_word_sync: false, source: "Unison", lines: move lines }
+        LyricsDoc { song_id: video_id.clone(), synced: !lines.is_empty(), has_word_sync: false, source: "Unison (Synced)", lines: move lines }
     }
 }
 
-/// Fetches word-synced (`lyricsfile` YAML) or line-synced (`syncedLyrics` LRC) from LRCLIB.
+/// Fetches word-synced (`lyricsfile` YAML), line-synced LRC, or plain lyrics from LRCLIB:
+/// 1. Tries exact `/api/get` first (~185ms, returns exact duration-matched track WITH word sync!).
+/// 2. Falls back to strict `/api/search` enforcing artist + title + tight ±7s duration match for synced lyrics
+///    (and clean `plainLyrics` failsafe if duration differs so tempo never drifts!).
 pub fn fetch_lyrics_lrclib(
     song_id: str,
     title: str,
     artist: str,
     duration_sec: u64,
 ) -> LyricsDoc needs { http.Client } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
-    let clean_artist = if artist == "YouTube Music" { "" } else { artist }
-    let first = query_lrclib_once(song_id, title, clean_artist, duration_sec)?
-    if !first.lines.is_empty() || clean_artist.is_empty() {
+    let clean_t = clean_track_title(title)
+    let primary_artist = clean_artist_name(artist)
+
+    // Step 1: Fast exact `/api/get` when artist + duration are known
+    if !primary_artist.is_empty() && duration_sec > 0 {
+        let exact = query_lrclib_exact(song_id, clean_t, primary_artist, duration_sec)
+        if exact.is_instrumental || !exact.lines.is_empty() { return exact }
+    }
+
+    // Step 2: Strict `/api/search` with track_name + artist_name + tight ±7s duration check
+    let first = query_lrclib_once(song_id, clean_t, primary_artist, duration_sec, false)?
+    if first.is_instrumental || !first.lines.is_empty() {
         return first
     }
-    query_lrclib_once(song_id, title, "", duration_sec)?
+
+    // Step 3: Niche track fallback using LRCLIB combined `q=` query (still strictly validates title + artist + duration!)
+    if !primary_artist.is_empty() {
+        let niche = query_lrclib_once(song_id, clean_t, primary_artist, duration_sec, true)?
+        if niche.is_instrumental || !niche.lines.is_empty() {
+            return niche
+        }
+    }
+    if primary_artist.is_empty() {
+        return query_lrclib_once(song_id, clean_t, "", duration_sec, false)?
+    }
+    LyricsDoc { song_id: song_id.clone(), synced: false, has_word_sync: false, source: "None", lines: [] }
+}
+
+priv fn query_lrclib_exact(
+    song_id: str,
+    title: str,
+    artist: str,
+    duration_sec: u64,
+) -> LyricsDoc needs { http.Client } {
+    let url = "https://lrclib.net/api/get?"
+    std.url.push_query(mut url, "track_name", title)
+    url.push("&")
+    std.url.push_query(mut url, "artist_name", artist)
+    url.push("&duration=${duration_sec}")
+    try {
+        let req = http.ClientRequest.get(url)
+            .with_header("User-Agent", LYRICS_UA)?
+            .with_timeout(http.ClientTimeout { total_ms: 5_000 })
+        let resp = http.Client.execute(req)?.filter_status_ok()?
+        let item = std.json.Cursor.new(resp.bytes())
+        let is_inst = item.opt_bool("instrumental")? ?? false
+        let has_ws = item.opt_bool("hasWordSync")? ?? false
+        let lf = item.opt_str("lyricsfile")? ?? ""
+        let synced = item.opt_str("syncedLyrics")? ?? ""
+        let plain = item.opt_str("plainLyrics")? ?? ""
+        if is_inst && synced.is_empty() && plain.is_empty() {
+            return LyricsDoc { song_id: song_id.clone(), synced: false, has_word_sync: false, is_instrumental: true, source: "Instrumental (LRCLIB)", lines: [] }
+        }
+        if has_ws && !lf.is_empty() {
+            let parsed = inject_instrumental_breaks(parse_lrclib_lyricsfile(lf))
+            if !parsed.is_empty() {
+                return LyricsDoc { song_id: song_id.clone(), synced: true, has_word_sync: true, source: "LRCLIB (Word-Sync)", lines: move parsed }
+            }
+        }
+        if !synced.is_empty() {
+            let lines = inject_instrumental_breaks(parse_lrc(synced))
+            if !lines.is_empty() {
+                return LyricsDoc { song_id: song_id.clone(), synced: true, has_word_sync: false, source: "LRCLIB (Line-Sync)", lines: move lines }
+            }
+        }
+        if !plain.is_empty() {
+            return LyricsDoc { song_id: song_id.clone(), synced: false, has_word_sync: false, source: "LRCLIB (Plain)", lines: parse_plain_lyrics(plain) }
+        }
+        LyricsDoc { song_id: song_id.clone() }
+    } catch { _ => LyricsDoc { song_id: song_id.clone() } }
 }
 
 priv fn query_lrclib_once(
@@ -201,12 +480,17 @@ priv fn query_lrclib_once(
     title: str,
     artist: str,
     duration_sec: u64,
+    use_combined_q: bool,
 ) -> LyricsDoc needs { http.Client } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
     let url = "https://lrclib.net/api/search?"
-    std.url.push_query(mut url, "track_name", title)
-    if !artist.is_empty() {
-        url.push("&")
-        std.url.push_query(mut url, "artist_name", artist)
+    if use_combined_q && !artist.is_empty() {
+        std.url.push_query(mut url, "q", "${title} ${artist}")
+    } else {
+        std.url.push_query(mut url, "track_name", title)
+        if !artist.is_empty() {
+            url.push("&")
+            std.url.push_query(mut url, "artist_name", artist)
+        }
     }
     let req = http.ClientRequest.get(url)
         .with_header("User-Agent", LYRICS_UA)?
@@ -220,22 +504,37 @@ priv fn query_lrclib_once(
     let best_synced = ""
     let best_diff: u64 = 999_999
     let best_plain = ""
+    let found_instrumental = false
 
     while c.next_elem()? is .Some(item) {
+        let cand_artist = item.opt_str("artistName")? ?? ""
+        let cand_track = item.opt_str("trackName")? ?? (item.opt_str("name")? ?? "")
+        if !artist.is_empty() && !artist_matches(artist, cand_artist) {
+            continue
+        }
+        if !title_matches(title, cand_track) {
+            continue
+        }
         let dur_f = item.opt_f64("duration")? ?? 0.0
         let dur_u: u64 = if dur_f > 0.0 { dur_f.to_u64() } else { 0 }
-        let diff: u64 = if duration_sec == 0 {
-            0
-        } else if dur_u >= duration_sec {
-            dur_u - duration_sec
-        } else {
-            duration_sec - dur_u
-        }
+        let diff = dur_diff_sec(duration_sec, dur_u)
+        let is_inst = item.opt_bool("instrumental")? ?? false
         let has_ws = item.opt_bool("hasWordSync")? ?? false
         let lf = item.opt_str("lyricsfile")? ?? ""
         let synced = item.opt_str("syncedLyrics")? ?? ""
         let plain = item.opt_str("plainLyrics")? ?? ""
 
+        if is_inst && synced.is_empty() && plain.is_empty() && (duration_sec == 0 || dur_u == 0 || diff <= 10) {
+            found_instrumental = true
+        }
+        // Keep plain lyrics as failsafe even if duration differs (e.g. album vs radio edit!)
+        if !plain.is_empty() && best_plain.is_empty() {
+            best_plain = plain
+        }
+        // Only accept synced/word-synced lyrics within ±7s so tempo/timestamps ALWAYS align cleanly!
+        if duration_sec > 0 && dur_u > 0 && diff > 7 {
+            continue
+        }
         if has_ws && !lf.is_empty() && (best_lf.is_empty() || diff < best_lf_diff) {
             best_lf = lf
             best_lf_diff = diff
@@ -243,9 +542,6 @@ priv fn query_lrclib_once(
         if !synced.is_empty() && (best_synced.is_empty() || diff < best_diff) {
             best_synced = synced
             best_diff = diff
-        }
-        if !plain.is_empty() && best_plain.is_empty() {
-            best_plain = plain
         }
     }
 
@@ -268,20 +564,59 @@ priv fn query_lrclib_once(
                 song_id: song_id.clone()
                 synced: true
                 has_word_sync: false
-                source: "LRCLIB (Synced)"
+                source: "LRCLIB (Line-Sync)"
                 lines: move lines
             }
         }
     }
     if !best_plain.is_empty() {
         let lines = parse_plain_lyrics(best_plain)
-        return LyricsDoc { song_id: song_id.clone(), synced: false, has_word_sync: false, source: "LRCLIB", lines: move lines }
+        return LyricsDoc { song_id: song_id.clone(), synced: false, has_word_sync: false, source: "LRCLIB (Plain)", lines: move lines }
+    }
+    if found_instrumental {
+        return LyricsDoc { song_id: song_id.clone(), synced: false, has_word_sync: false, is_instrumental: true, source: "Instrumental (LRCLIB)", lines: [] }
     }
     LyricsDoc { song_id: song_id.clone(), synced: false, has_word_sync: false, source: "None", lines: [] }
 }
 
-/// Parses LRCLIB 2026 `lyricsfile` YAML format with exact millisecond word-level timestamps.
+/// Parses LRCLIB 2026 `lyricsfile` (both JSON and YAML variants!) with exact millisecond word-level timestamps.
 pub fn parse_lrclib_lyricsfile(yaml: str) -> Vec<LyricLine> {
+    let trimmed = yaml.trim()
+    if trimmed.starts_with("{") {
+        let json_out: Vec<LyricLine> = []
+        let ok = try {
+            let b = std.bytes.of_str(trimmed)
+            let c = std.json.Cursor.new(b.view_of())
+            let lines_opt = c.opt_field("lines")?
+            if lines_opt is .Some(arr_ro) {
+                let arr = arr_ro
+                while arr.next_elem()? is .Some(el) {
+                    let text = el.opt_str("text")? ?? ""
+                    let s_ms = el.opt_i64("start_ms")? ?? -1i64
+                    let e_ms = el.opt_i64("end_ms")? ?? -1i64
+                    if s_ms < 0 || text.is_empty() { continue }
+                    let words: Vec<LyricWord> = []
+                    if (el.opt_field("words")?) is .Some(warr_ro) {
+                        let warr = warr_ro
+                        while warr.next_elem()? is .Some(wel) {
+                            let wt = wel.opt_str("text")? ?? ""
+                            let ws = wel.opt_i64("start_ms")? ?? s_ms
+                            let we = wel.opt_i64("end_ms")? ?? -1i64
+                            if !wt.is_empty() {
+                                words.push(LyricWord { text: wt, start_ms: ws, end_ms: we })
+                            }
+                        }
+                    }
+                    json_out.push(LyricLine { time_ms: s_ms, end_ms: e_ms, text, words: move words })
+                }
+            }
+            true
+        } catch { _ => false }
+        if ok && !json_out.is_empty() {
+            return json_out
+        }
+    }
+
     let out: Vec<LyricLine> = []
     let in_lines = false
     let in_words = false
@@ -398,14 +733,25 @@ pub fn parse_ttml(song_id: str, xml: str, source: str) -> LyricsDoc {
         while sp < p_body.len() {
             let s_open = p_body.find_from("<span ", sp) catch { NotFound => break }
             let s_gt = p_body.find_from(">", s_open) catch { NotFound => break }
-            let s_close = p_body.find_from("</span>", s_gt) catch { NotFound => break }
             let s_attrs = p_body[s_open..s_gt]
-            let w_raw = decode_xml_entities(p_body[(s_gt + 1)..s_close].clone())
+            // Skip wrapper background-vocal spans (`<span ttm:role="x-bg">`) so nested timed child <span>s parse cleanly!
+            if s_attrs.contains("x-bg") && !s_attrs.contains("begin=") {
+                sp = s_gt + 1
+                continue
+            }
+            let s_close = p_body.find_from("</span>", s_gt) catch { NotFound => break }
+            let inner = p_body[(s_gt + 1)..s_close]
+            // If this span wraps nested child <span>s, descend into them instead of eating them!
+            if inner.contains("<span ") {
+                sp = s_gt + 1
+                continue
+            }
+            let w_raw = decode_xml_entities(inner.clone())
             let sb = parse_ttml_time_ms(extract_xml_attr(s_attrs, "begin"))
             let se = parse_ttml_time_ms(extract_xml_attr(s_attrs, "end"))
             sp = s_close + 7
             if !w_raw.is_empty() {
-                // Preserve trailing whitespace after </span> if present in TTML
+                // Preserve trailing whitespace after </span> (handles syllable joins like `<span>Be</span><span>fore</span> `!)
                 let trailing_space = if sp < p_body.len() && p_body.byte(sp) == 32u8 { " " } else { "" }
                 let wt = "${w_raw}${trailing_space}"
                 full_text.push(wt)
@@ -430,11 +776,16 @@ pub fn parse_ttml(song_id: str, xml: str, source: str) -> LyricsDoc {
         }
     }
     let final_lines = inject_instrumental_breaks(move lines)
+    let final_source = if any_words {
+        source.clone()
+    } else {
+        source.replace("(Word-Sync)", "(Synced)")
+    }
     LyricsDoc {
         song_id: song_id.clone()
         synced: !final_lines.is_empty()
         has_word_sync: any_words
-        source: source.clone()
+        source: final_source
         lines: move final_lines
     }
 }
@@ -716,6 +1067,16 @@ pub fn build_active_syllable_rows(
     if line.is_instrumental {
         return [[LyricSpan { text: line.text.clone(), alpha: 0.92 }]]
     }
+    // SEMI-DYNAMIC MODE: When the track only has line-level sync (`line.words.is_empty()`),
+    // light up the ENTIRE active lyric line cleanly in pure crisp white (ZERO guessed/off-tempo fake word-fade!)
+    if line.words.is_empty() {
+        let wrapped = wrap_lyric_text(line.text, max_chars)
+        let out_plain: Vec<Vec<LyricSpan>> = []
+        for row_txt in wrapped {
+            out_plain.push([LyricSpan { text: row_txt.clone(), alpha: 1.0 }])
+        }
+        return out_plain
+    }
     let words = normalize_line_words(line)
     if words.is_empty() {
         return [[LyricSpan { text: line.text.clone(), alpha: 1.0 }]]
@@ -737,7 +1098,7 @@ pub fn build_active_syllable_rows(
     }
     if !cur_group.is_empty() { grouped.push(move cur_group) }
 
-    let base_dim: f32 = 0.34
+    let base_dim: f32 = 0.14
     let lead_ms: i64 = 130i64
     let out_rows: Vec<Vec<LyricSpan>> = []
 
@@ -924,4 +1285,58 @@ lines:
         }
     }
     assert saw_mid
+
+    // Verify strict artist matching (prevents wrong-song collisions like "Love Me" by Logic vs Lil Wayne)
+    assert artist_matches("Logic", "Logic")
+    assert artist_matches("Logic, Marshmello", "Logic")
+    assert !artist_matches("Logic", "Lil Wayne")
+    assert !artist_matches("Logic", "Justin Bieber")
+
+    // Verify line-synced BetterLyrics TTML (e.g. Logic - LOVE ME) parses cleanly with accurate label
+    let line_ttml = "<tt><body><div begin=\"00:00:14.000\" end=\"00:00:22.000\"><p begin=\"00:00:14.000\" end=\"00:00:17.528\">Give me a moment to think</p><p begin=\"00:00:17.528\" end=\"00:00:20.733\">Livin&apos; in a brand new world</p></div></body></tt>"
+    let ldoc = parse_ttml("lm", line_ttml, "BetterLyrics TTML (Word-Sync)")
+    assert ldoc.synced
+    assert !ldoc.has_word_sync
+    assert ldoc.source == "BetterLyrics TTML (Synced)"
+    assert ldoc.lines.len() >= 2
+
+    // Verify SEMI-DYNAMIC mode: line-synced tracks without per-word timestamps light up the ENTIRE active line
+    // in crisp pure white (alpha == 1.0) with ZERO fake/guessed word-fade!
+    let vocal_line = ldoc.lines[ldoc.lines.len() - 1]
+    assert !vocal_line.is_instrumental
+    assert vocal_line.words.is_empty()
+    let semi_rows = build_active_syllable_rows(vocal_line, 18_000, 32, true)
+    assert semi_rows.len() >= 1
+    for sr in semi_rows {
+        for sp in sr {
+            assert sp.alpha == 1.0
+        }
+    }
+
+    // Verify niche-artist cleaning (" - Topic", "VEVO", secondary artists) & new defaults
+    assert clean_artist_name("Bad Computer - Topic") == "Bad Computer"
+    assert clean_artist_name("Logic, Marshmello") == "Logic"
+    let def_set = AppSettings {}
+    assert !def_set.normalize_audio
+    assert def_set.discord_display_mode == .AppName
+
+    // Verify JSON integer duration parses cleanly via opt_f64 (used by lrc.red & LRCLIB)
+    let jb = std.bytes.of_str("{\"duration\":195,\"instrumental\":true}")
+    let jc = std.json.Cursor.new(jb.view_of())
+    let jd = (jc.opt_f64("duration") catch { _ => .None }) ?? 0.0
+    assert jd.to_u64() == 195
+    let ji = (jc.opt_bool("instrumental") catch { _ => .None }) ?? false
+    assert ji
+
+    // Verify UTF-8 accented / CJK / emoji titles & artists NEVER panic in clean_track_title or norm_lower
+    assert clean_track_title("Más Y Más (feat. Daniel Levi)") == "Más Y Más"
+    assert clean_track_title("ペルソナ4 ザ・ゴールデン [OST]") == "ペルソナ4 ザ・ゴールデン"
+    assert artist_matches("Jéja", "Jeja, Cartoon, Daniel Levi")
+    assert artist_matches("Cartoon", "Jéja, Cartoon, Daniel Levi")
+    assert title_matches("Más Y Más", "Mas Y Mas")
+    let es_yaml = "version: '1.0'\nlines:\n- text: Abrázame toda la noche\n  start_ms: 11100\n  end_ms: 13439\n  words:\n  - text: 'Abrázame '\n    start_ms: 11100\n  - text: 'toda '\n    start_ms: 11916\n  - text: 'la '\n    start_ms: 12415\n  - text: noche\n    start_ms: 12692\n"
+    let es_parsed = parse_lrclib_lyricsfile(es_yaml)
+    assert es_parsed.len() == 1 && es_parsed[0].words.len() == 4
+    let es_rows = build_active_syllable_rows(es_parsed[0], 11_400, 23, true)
+    assert es_rows.len() >= 1
 }

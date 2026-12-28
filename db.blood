@@ -377,6 +377,7 @@ pub fn db_load_settings() -> AppSettings needs { sql.Db } fails { sql.Error } {
             else if r.v == "history" { s.startup_screen = .History }
             else { s.startup_screen = .Home }
         }
+        else if r.k == "true_shuffle" { s.true_shuffle = r.v == "1" }
         else if r.k == "gapless_playback" { s.gapless_playback = r.v == "1" }
         else if r.k == "skip_silence" { s.skip_silence = r.v == "1" }
         else if r.k == "normalize_audio" { s.normalize_audio = r.v == "1" }
@@ -396,6 +397,14 @@ pub fn db_load_settings() -> AppSettings needs { sql.Db } fails { sql.Error } {
         else if r.k == "eq_treble_db" { s.eq_treble_db = (std.num.parse_f64(r.v) catch { _ => 0.0 }).to_f32() }
         else if r.k == "buffer_frames" { s.buffer_frames = std.num.parse_u64(r.v) catch { _ => 1024 } }
         else if r.k == "lyrics_enabled" { s.lyrics_enabled = r.v == "1" }
+        else if r.k == "lyrics_provider" {
+            if r.v == "apple" { s.lyrics_provider = .AppleTtml }
+            else if r.v == "betterlyrics" { s.lyrics_provider = .BetterLyrics }
+            else if r.v == "lrclib" { s.lyrics_provider = .LrcLib }
+            else if r.v == "unison" { s.lyrics_provider = .Unison }
+            else if r.v == "ytm" { s.lyrics_provider = .YouTubeMusic }
+            else { s.lyrics_provider = .Auto }
+        }
         else if r.k == "lyrics_syllable_fade" { s.lyrics_syllable_fade = r.v == "1" }
         else if r.k == "auto_translate_lyrics" { s.auto_translate_lyrics = r.v == "1" }
         else if r.k == "auto_radio" { s.auto_radio = r.v == "1" }
@@ -404,8 +413,8 @@ pub fn db_load_settings() -> AppSettings needs { sql.Db } fails { sql.Error } {
         else if r.k == "discord_client_id" { s.discord_client_id = r.v.clone() }
         else if r.k == "discord_display_mode" {
             if r.v == "artist" { s.discord_display_mode = .ArtistName }
-            else if r.v == "app" { s.discord_display_mode = .AppName }
-            else { s.discord_display_mode = .TrackName }
+            else if r.v == "track" { s.discord_display_mode = .TrackName }
+            else { s.discord_display_mode = .AppName }
         }
         else if r.k == "discord_details_tpl" { s.discord_details_tpl = r.v.clone() }
         else if r.k == "discord_state_tpl" { s.discord_state_tpl = r.v.clone() }
@@ -465,6 +474,7 @@ pub fn db_save_all_settings(s: AppSettings) needs { sql.Db } fails { sql.Error }
     db_save_setting("reduce_motion", if s.reduce_motion { "1" } else { "0" })?
     db_save_setting("lyrics_font_scale", "${s.lyrics_font_scale}")?
     db_save_setting("startup_screen", st_scr)?
+    db_save_setting("true_shuffle", if s.true_shuffle { "1" } else { "0" })?
     db_save_setting("gapless_playback", if s.gapless_playback { "1" } else { "0" })?
     db_save_setting("skip_silence", if s.skip_silence { "1" } else { "0" })?
     db_save_setting("normalize_audio", if s.normalize_audio { "1" } else { "0" })?
@@ -475,7 +485,16 @@ pub fn db_save_all_settings(s: AppSettings) needs { sql.Db } fails { sql.Error }
     db_save_setting("eq_bass_db", "${s.eq_bass_db}")?
     db_save_setting("eq_treble_db", "${s.eq_treble_db}")?
     db_save_setting("buffer_frames", "${s.buffer_frames}")?
+    let lprov = match s.lyrics_provider {
+        .AppleTtml => "apple"
+        .BetterLyrics => "betterlyrics"
+        .LrcLib => "lrclib"
+        .Unison => "unison"
+        .YouTubeMusic => "ytm"
+        .Auto => "auto"
+    }
     db_save_setting("lyrics_enabled", if s.lyrics_enabled { "1" } else { "0" })?
+    db_save_setting("lyrics_provider", lprov)?
     db_save_setting("lyrics_syllable_fade", if s.lyrics_syllable_fade { "1" } else { "0" })?
     db_save_setting("auto_translate_lyrics", if s.auto_translate_lyrics { "1" } else { "0" })?
     db_save_setting("auto_radio", if s.auto_radio { "1" } else { "0" })?
@@ -529,7 +548,7 @@ pub fn deserialize_account_cache(raw: str) -> AccountInfo {
 
 pub fn serialize_playlists_cache(pls: [PlaylistSummary]) -> str {
     let out = ""
-    let lim = std.num.min<u64>(pls.len(), 32)
+    let lim = std.num.min<u64>(pls.len(), 300)
     for i in 0..lim {
         let p = pls[i]
         if i > 0 { out.push("\n") }
@@ -559,7 +578,7 @@ pub fn deserialize_playlists_cache(raw: str) -> Vec<PlaylistSummary> {
 
 pub fn serialize_home_cache(sections: [HomeSection]) -> str {
     let out = ""
-    let max_s = std.num.min<u64>(sections.len(), 6)
+    let max_s = std.num.min<u64>(sections.len(), 16)
     for si in 0..max_s {
         let sec = sections[si]
         if !out.is_empty() { out.push("\n") }
@@ -643,10 +662,223 @@ pub fn deserialize_home_cache(raw: str) -> Vec<HomeSection> {
     out
 }
 
+priv fn screen_to_str(sc: Screen) -> str {
+    match sc {
+        .Home => "home"
+        .Explore => "explore"
+        .Library => "library"
+        .LocalFiles => "local"
+        .History | .Stats => "history"
+        .Search => "search"
+        .ArtistView => "artist"
+        .AlbumView => "album"
+        .PlaylistView => "playlist"
+        .Settings => "settings"
+    }
+}
+
+priv fn str_to_screen(s: str) -> Screen {
+    if s == "explore" { .Explore }
+    else if s == "library" { .Library }
+    else if s == "local" { .LocalFiles }
+    else if s == "history" { .History }
+    else if s == "artist" { .ArtistView }
+    else if s == "album" { .AlbumView }
+    else if s == "playlist" { .PlaylistView }
+    else { .Home }
+}
+
+priv fn lib_tab_to_str(t: LibraryTab) -> str {
+    match t {
+        .Playlists => "playlists"
+        .Songs => "songs"
+        .Albums => "albums"
+        .Artists => "artists"
+        .Subscriptions => "subs"
+        .Uploads => "uploads"
+    }
+}
+
+priv fn str_to_lib_tab(s: str) -> LibraryTab {
+    if s == "songs" { .Songs }
+    else if s == "albums" { .Albums }
+    else if s == "artists" { .Artists }
+    else if s == "subs" { .Subscriptions }
+    else if s == "uploads" { .Uploads }
+    else { .Playlists }
+}
+
+priv fn np_tab_to_str(t: NowPlayingTab) -> str {
+    match t {
+        .UpNext => "upnext"
+        .Lyrics => "lyrics"
+        .Related => "related"
+    }
+}
+
+priv fn str_to_np_tab(s: str) -> NowPlayingTab {
+    if s == "upnext" { .UpNext }
+    else if s == "related" { .Related }
+    else { .Lyrics }
+}
+
+priv fn repeat_to_str(r: RepeatMode) -> str {
+    match r { .Off => "off", .All => "all", .One => "one" }
+}
+
+priv fn str_to_repeat(s: str) -> RepeatMode {
+    if s == "all" { .All } else if s == "one" { .One } else { .Off }
+}
+
+priv fn serialize_song_line(tag: str, song: Song) -> str {
+    let lk = if song.liked { "1" } else { "0" }
+    let dl = if song.downloaded { "1" } else { "0" }
+    let ex = if song.explicit { "1" } else { "0" }
+    "${tag}\t${esc_field(song.id)}\t${esc_field(song.title)}\t${esc_field(song.artist)}\t${esc_field(song.artist_id)}\t${esc_field(song.album)}\t${esc_field(song.album_id)}\t${song.duration_sec}\t${esc_field(song.thumbnail_url)}\t${lk}\t${dl}\t${esc_field(song.local_path)}\t${ex}"
+}
+
+priv fn parse_song_parts(parts: [str]) -> Option<Song> {
+    if parts.len() < 13 || parts[1].is_empty() { return .None }
+    let dur = std.num.parse_u64(parts[7]) catch { _ => 0u64 }
+    .Some(Song {
+        id: parts[1].clone()
+        title: parts[2].clone()
+        artist: parts[3].clone()
+        artist_id: parts[4].clone()
+        album: parts[5].clone()
+        album_id: parts[6].clone()
+        duration_sec: dur
+        thumbnail_url: parts[8].clone()
+        liked: parts[9] == "1"
+        downloaded: parts[10] == "1"
+        local_path: parts[11].clone()
+        explicit: parts[12] == "1"
+    })
+}
+
+/// Serializes the active playback session (song, exact timestamp, queue, playlist/screen, repeat/shuffle) for seamless resume!
+pub fn serialize_str_set(items: Set<str>) -> str {
+    let out = ""
+    let first = true
+    for k in items.items_view() {
+        if !first { out.push("\n") }
+        first = false
+        out.push(esc_field(k))
+    }
+    out
+}
+
+pub fn deserialize_str_set(raw: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    if raw.is_empty() { return out }
+    for line in raw.lines() {
+        let t = line.trim()
+        if !t.is_empty() { let _ = out.insert(t) }
+    }
+    out
+}
+
+pub fn serialize_playback_session(sess: PlaybackSession) -> str {
+    let fp = if sess.full_player_open { "1" } else { "0" }
+    let pl_loc = if sess.playlist_is_local { "1" } else { "0" }
+    let shuf = if sess.shuffle_on { "1" } else { "0" }
+    let out = "META\t${screen_to_str(sess.screen)}\t${lib_tab_to_str(sess.library_tab)}\t${esc_field(sess.active_mood)}\t${fp}\t${np_tab_to_str(sess.now_playing_tab)}\t${esc_field(sess.playlist_id)}\t${pl_loc}\t${esc_field(sess.album_id)}\t${esc_field(sess.artist_id)}\t${esc_field(sess.playing_context)}\t${sess.queue_index}\t${sess.position_ms}\t${sess.duration_ms}\t${repeat_to_str(sess.repeat_mode)}\t${shuf}"
+    if sess.current_song is .Some(cs) {
+        out.push("\n")
+        out.push(serialize_song_line("CUR", cs))
+    }
+    let lim = std.num.min<u64>(sess.queue.len(), 120)
+    for i in 0..lim {
+        out.push("\n")
+        out.push(serialize_song_line("Q", sess.queue[i]))
+    }
+    out
+}
+
+pub fn deserialize_playback_session(raw: str) -> PlaybackSession {
+    let sess = PlaybackSession {}
+    if raw.is_empty() { return sess }
+    for line in raw.lines() {
+        let parts = line.split("\t")
+        if parts.is_empty() { continue }
+        if parts[0] == "META" && parts.len() >= 16 {
+            sess.screen = str_to_screen(parts[1])
+            sess.library_tab = str_to_lib_tab(parts[2])
+            sess.active_mood = if parts[3].is_empty() { "All" } else { parts[3].clone() }
+            sess.full_player_open = parts[4] == "1"
+            sess.now_playing_tab = str_to_np_tab(parts[5])
+            sess.playlist_id = parts[6].clone()
+            sess.playlist_is_local = parts[7] == "1"
+            sess.album_id = parts[8].clone()
+            sess.artist_id = parts[9].clone()
+            sess.playing_context = if parts[10].is_empty() { "Quick picks" } else { parts[10].clone() }
+            sess.queue_index = std.num.parse_u64(parts[11]) catch { _ => 0u64 }
+            sess.position_ms = std.num.parse_i64(parts[12]) catch { _ => 0i64 }
+            sess.duration_ms = std.num.parse_i64(parts[13]) catch { _ => 0i64 }
+            sess.repeat_mode = str_to_repeat(parts[14])
+            sess.shuffle_on = parts[15] == "1"
+        } else if parts[0] == "CUR" {
+            if parse_song_parts(parts.view_of()) is .Some(cs) {
+                sess.current_song = .Some(move cs)
+            }
+        } else if parts[0] == "Q" {
+            if parse_song_parts(parts.view_of()) is .Some(qs) {
+                sess.queue.push(move qs)
+            }
+        }
+    }
+    if sess.queue_index >= sess.queue.len() && !sess.queue.is_empty() {
+        sess.queue_index = 0
+    }
+    sess
+}
+
+/// Caches the most recently opened YouTube Music playlist so returning to it on relaunch is instant (0 ms)!
+pub fn serialize_playlist_detail_cache(detail: PlaylistDetail) -> str {
+    let pl = detail.playlist
+    let loc = if pl.is_local { "1" } else { "0" }
+    let out = "PL\t${esc_field(pl.id)}\t${esc_field(pl.title)}\t${esc_field(pl.author)}\t${esc_field(pl.song_count)}\t${esc_field(pl.thumbnail_url)}\t${loc}"
+    let lim = std.num.min<u64>(detail.songs.len(), 150)
+    for i in 0..lim {
+        out.push("\n")
+        out.push(serialize_song_line("S", detail.songs[i]))
+    }
+    out
+}
+
+pub fn deserialize_playlist_detail_cache(raw: str) -> Option<PlaylistDetail> {
+    if raw.is_empty() { return .None }
+    let has_pl = false
+    let pl = PlaylistSummary { id: "", title: "Playlist" }
+    let songs: Vec<Song> = []
+    for line in raw.lines() {
+        let parts = line.split("\t")
+        if parts.is_empty() { continue }
+        if parts[0] == "PL" && parts.len() >= 7 && !parts[1].is_empty() {
+            pl = PlaylistSummary {
+                id: parts[1].clone()
+                title: parts[2].clone()
+                author: parts[3].clone()
+                song_count: parts[4].clone()
+                thumbnail_url: parts[5].clone()
+                is_local: parts[6] == "1"
+            }
+            has_pl = true
+        } else if parts[0] == "S" {
+            if parse_song_parts(parts.view_of()) is .Some(sg) {
+                songs.push(move sg)
+            }
+        }
+    }
+    if !has_pl { return .None }
+    .Some(PlaylistDetail { playlist: move pl, songs: move songs })
+}
+
 test "sqlite library, playlists, history, and stats roundtrip" {
     provide { std.sys.Clock.Live, sql.sqlite.Memory } {
         db_init_schema()?
         let s1 = Song { id: "dQw4w9WgXcQ", title: "Into the Night", artist: "YOASOBI", duration_sec: 263 }
+        let s2 = Song { id: "lGro4KgwRIc", title: "Más Y Más", artist: "Jéja, Cartoon", duration_sec: 208 }
         db_record_play(s1, 1000)?
         db_set_liked(s1, true, 1001)?
         let lib = db_load_library_songs()?
@@ -673,5 +905,33 @@ test "sqlite library, playlists, history, and stats roundtrip" {
         db_save_cache("home_sections", serialize_home_cache(hsec.view_of()))?
         let hsec2 = deserialize_home_cache(db_load_cache("home_sections")?)
         assert hsec2.len() == 1 && hsec2[0].title == "Quick picks" && hsec2[0].items.len() == 1
+
+        // Playback session resume cache roundtrip (song, exact timestamp, queue, active playlist, repeat/shuffle)
+        let sess = PlaybackSession {
+            screen: .PlaylistView
+            playlist_id: "VLPL_edm"
+            playlist_is_local: false
+            playing_context: "Hardcore EDM"
+            queue_index: 1
+            position_ms: 94_500
+            duration_ms: 208_000
+            repeat_mode: .All
+            shuffle_on: true
+            current_song: .Some(s2.clone())
+            queue: [s1.clone(), s2.clone()]
+        }
+        db_save_cache("playback_session", serialize_playback_session(sess))?
+        let r_sess = deserialize_playback_session(db_load_cache("playback_session")?)
+        assert r_sess.screen == .PlaylistView
+        assert r_sess.playlist_id == "VLPL_edm"
+        assert r_sess.playing_context == "Hardcore EDM"
+        assert r_sess.queue_index == 1 && r_sess.queue.len() == 2
+        assert r_sess.position_ms == 94_500 && r_sess.duration_ms == 208_000
+        assert r_sess.repeat_mode == .All && r_sess.shuffle_on
+        if r_sess.current_song is .Some(rc) {
+            assert rc.id == "lGro4KgwRIc" && rc.title == "Más Y Más"
+        } else {
+            assert false
+        }
     }
 }

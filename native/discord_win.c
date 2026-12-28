@@ -217,7 +217,7 @@ static bool rpc_send_activity(const DiscordPayload *p) {
     } else {
         char act_hdr[128];
         int32_t sdt = p->status_display_type;
-        if (sdt < 0 || sdt > 2) sdt = 2;
+        if (sdt < 0 || sdt > 2) sdt = 0;
         snprintf(act_hdr, sizeof(act_hdr), "\"activity\":{\"type\":2,\"status_display_type\":%d", (int)sdt);
         pos = json_append_raw(json, sizeof(json), pos, act_hdr);
 

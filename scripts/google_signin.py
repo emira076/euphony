@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
 """
-Maple-style Google / YouTube Music Sign-In Window helper for InnerTune-Blood.
+Maple-style Google / YouTube Music Sign-In Window helper for Euphony.
 Launches a clean Microsoft Edge / Chrome app-mode sign-in window on a dedicated
-profile directory and captures YouTube Music session cookies via local CDP once
-the user completes sign-in. Uses Python standard library only.
+profile directory and captures live-verified YouTube Music session cookies via
+local CDP once the user actually lands on music.youtube.com and is signed in.
+Uses Python standard library only.
 """
 
 import base64
 import hashlib
 import json
 import os
-import random
 import socket
 import struct
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 
@@ -106,11 +107,27 @@ def ws_recv_text(sock):
         if opcode == 0x8:
             raise RuntimeError("WebSocket closed")
         if opcode == 0x9:
-            # Pong
             ws_send_text(sock, "")
             continue
         if opcode == 0x1:
             return data.decode("utf-8", errors="replace")
+
+
+def cdp_command(port, ws_path, method, params=None):
+    sock = ws_connect("127.0.0.1", port, ws_path)
+    try:
+        payload = {"id": 1, "method": method}
+        if params:
+            payload["params"] = params
+        ws_send_text(sock, json.dumps(payload))
+        for _ in range(12):
+            raw = ws_recv_text(sock)
+            msg = json.loads(raw)
+            if msg.get("id") == 1:
+                return msg.get("result", {})
+    finally:
+        sock.close()
+    return {}
 
 
 def cdp_get_cookies(port):
@@ -122,28 +139,82 @@ def cdp_get_cookies(port):
     for t in targets:
         if t.get("type") == "page":
             u = t.get("url", "")
-            if "music.youtube.com" in u:
+            host = urllib.parse.urlparse(u).netloc.lower()
+            # Strict host match so accounts.google.com/?continue=https://music.youtube.com/ NEVER false-triggers!
+            if host == "music.youtube.com":
                 on_ytm = True
                 page = t
                 break
             if page is None:
                 page = t
     if not page or "webSocketDebuggerUrl" not in page:
-        return on_ytm, []
+        return on_ytm, None, []
 
     ws_url = page["webSocketDebuggerUrl"]
     path = ws_url.split(f":{port}", 1)[1]
-    sock = ws_connect("127.0.0.1", port, path)
+    res = cdp_command(port, path, "Network.getAllCookies")
+    return on_ytm, path, res.get("cookies", [])
+
+
+def extract_yt_cookie_header(cookies):
+    now = time.time()
+    yt = {}
+    # First pass: .youtube.com cookies; second pass: music.youtube.com overrides
+    for exact in (False, True):
+        for c in cookies:
+            dom = c.get("domain", "").lower()
+            if exact:
+                if dom != "music.youtube.com":
+                    continue
+            else:
+                if dom not in (".youtube.com", "youtube.com"):
+                    continue
+            exp = c.get("expires", -1)
+            if exp and exp > 0 and exp < now:
+                continue
+            val = c.get("value", "")
+            if val:
+                yt[c["name"]] = val
+    return yt, "; ".join(f"{k}={v}" for k, v in yt.items())
+
+
+def verify_cookies_live(yt_dict, cookie_header):
+    sap = yt_dict.get("SAPISID") or yt_dict.get("__Secure-3PAPISID") or ""
+    if not sap:
+        return False
+    ts = int(time.time())
+    h = hashlib.sha1(f"{ts} {sap} https://music.youtube.com".encode("utf-8")).hexdigest()
+    body = json.dumps({
+        "context": {
+            "client": {
+                "clientName": "WEB_REMIX",
+                "clientVersion": "1.20250115.01.00",
+                "hl": "en",
+                "gl": "US",
+            }
+        }
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://music.youtube.com/youtubei/v1/account/account_menu?prettyPrint=false",
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Origin": "https://music.youtube.com",
+            "Referer": "https://music.youtube.com/",
+            "X-Origin": "https://music.youtube.com",
+            "X-Goog-AuthUser": "0",
+            "Cookie": cookie_header,
+            "Authorization": f"SAPISIDHASH {ts}_{h}",
+        },
+        method="POST",
+    )
     try:
-        ws_send_text(sock, json.dumps({"id": 1, "method": "Network.getAllCookies"}))
-        for _ in range(10):
-            raw = ws_recv_text(sock)
-            msg = json.loads(raw)
-            if msg.get("id") == 1:
-                return on_ytm, msg.get("result", {}).get("cookies", [])
-    finally:
-        sock.close()
-    return on_ytm, []
+        with urllib.request.urlopen(req, timeout=6.0) as r:
+            raw = r.read().decode("utf-8", errors="replace")
+            return "activeAccountHeaderRenderer" in raw
+    except Exception:
+        return False
 
 
 def main():
@@ -168,43 +239,52 @@ def main():
     ]
     proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    deadline = time.time() + 240.0  # 4 minutes for user + 2FA
+    deadline = time.time() + 240.0
     cookie_header = ""
+    last_ws_path = None
     try:
         while time.time() < deadline:
             if proc.poll() is not None:
                 break
             try:
-                on_ytm, cookies = cdp_get_cookies(port)
-                yt_cookies = {}
-                for c in cookies:
-                    dom = c.get("domain", "")
-                    if "youtube.com" in dom:
-                        yt_cookies[c["name"]] = c["value"]
-                has_sapisid = ("SAPISID" in yt_cookies) or ("__Secure-3PAPISID" in yt_cookies)
-                has_sid = ("SID" in yt_cookies) or ("__Secure-3PSID" in yt_cookies) or ("__Secure-1PSID" in yt_cookies)
-                if on_ytm and has_sapisid and has_sid:
-                    # Wait briefly for any final YouTube Music session cookies to settle
-                    time.sleep(1.2)
-                    _, cookies2 = cdp_get_cookies(port)
-                    for c in cookies2:
-                        dom = c.get("domain", "")
-                        if "youtube.com" in dom:
-                            yt_cookies[c["name"]] = c["value"]
-                    cookie_header = "; ".join(f"{k}={v}" for k, v in yt_cookies.items())
-                    break
+                on_ytm, ws_path, cookies = cdp_get_cookies(port)
+                if ws_path:
+                    last_ws_path = ws_path
+                if on_ytm and cookies:
+                    yt_dict, candidate = extract_yt_cookie_header(cookies)
+                    has_sap = ("SAPISID" in yt_dict) or ("__Secure-3PAPISID" in yt_dict)
+                    has_sid = ("SID" in yt_dict) or ("__Secure-3PSID" in yt_dict) or ("__Secure-1PSID" in yt_dict)
+                    if has_sap and has_sid:
+                        # Give YouTube Music 1.5s to finish setting rotated PSIDTS / SIDCC cookies, then verify live!
+                        time.sleep(1.5)
+                        _, ws_path2, cookies2 = cdp_get_cookies(port)
+                        if ws_path2:
+                            last_ws_path = ws_path2
+                        if cookies2:
+                            yt_dict, candidate = extract_yt_cookie_header(cookies2)
+                        if verify_cookies_live(yt_dict, candidate):
+                            cookie_header = candidate
+                            break
             except Exception:
                 pass
             time.sleep(0.8)
     finally:
-        try:
-            proc.terminate()
-            proc.wait(timeout=3)
-        except Exception:
+        # Close Edge gracefully via CDP so profile cookies flush cleanly to disk!
+        if last_ws_path:
             try:
-                proc.kill()
+                cdp_command(port, last_ws_path, "Browser.close")
+                proc.wait(timeout=3)
             except Exception:
                 pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
     if cookie_header:
         sys.stdout.write(cookie_header)

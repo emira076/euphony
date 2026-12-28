@@ -5,12 +5,23 @@ pub enum PlayerOverlay {
     None
     FullPlayer
     AccountModal
+    SongContextMenu
     SleepTimerSheet
     AudioEffectsSheet
     AddToPlaylistSheet
+    SongDetailsModal
+}
+
+@derive(Eq, Show)
+pub enum ContextTarget {
+    Track { pub song: Song }
+    Album { pub album: AlbumSummary }
+    Playlist { pub playlist: PlaylistSummary }
+    Artist { pub artist: ArtistSummary }
 }
 
 pub enum Msg {
+    NoOp
     Tick
     Navigate { pub screen: Screen }
     GoBack
@@ -38,12 +49,24 @@ pub enum Msg {
     FocusSearch
     // Browse & Details
     OpenAlbum { pub browse_id: str }
+    OpenAlbumByName { pub album_id: str, pub album_name: str, pub artist_name: str }
     OpenArtist { pub browse_id: str }
+    OpenArtistByName { pub artist_id: str, pub artist_name: str }
     OpenPlaylist { pub id: str, pub is_local: bool }
     PlayAlbumAll { pub shuffle: bool }
+    PlayArtistAll
     PlayArtistShuffle
     StartArtistRadio
+    SetArtistReleaseFilter { pub filter: u8 }
+    ToggleArtistShowAllSongs
+    ToggleArtistFullBio
     PlayPlaylistAll { pub shuffle: bool }
+    PlaylistLoadMore
+    PlaylistShowAll
+    PlayAlbumById { pub browse_id: str, pub shuffle: bool }
+    PlayPlaylistById { pub id: str, pub is_local: bool, pub shuffle: bool }
+    StartArtistRadioById { pub browse_id: str, pub artist_name: str }
+    CopyLink { pub url: str }
     // Playback
     PlaySong { pub song: Song }
     PlaySongInContext { pub songs: Vec<Song>, pub index: u64, pub context: str }
@@ -59,9 +82,21 @@ pub enum Msg {
     ToggleShuffle
     SetVolume { pub vol: f32 }
     ToggleMute
-    // Track Actions
+    // Track Actions & Context Menu
+    OpenSongContextMenu { pub song: Song, pub x: f32, pub y: f32 }
+    ToggleContextPlaylistPicker
+    OpenContextPlaylistPicker { pub song: Song }
+    AddSongToCloudPlaylist { pub playlist_id: str, pub playlist_title: str, pub song: Song }
+    CreateAndAddPlaylist { pub song: Song }
+    PlaySongNext { pub song: Song }
+    PlaySongLast { pub song: Song }
+    StartRadioFromSong { pub song: Song }
+    CopySongLink { pub song: Song }
+    ViewSongDetails { pub song: Song }
     ToggleLikeSong { pub song: Song }
     ToggleLikeCurrent
+    ToggleDislikeSong { pub song: Song }
+    ToggleDislikeCurrent
     DownloadSong { pub song: Song }
     DownloadCurrent
     AddSongToQueue { pub song: Song }
@@ -70,6 +105,7 @@ pub enum Msg {
     ClearQueue
     StartRadioFromCurrent
     // Ambient Now Playing & Overlays
+    ToggleFullPlayer
     OpenOverlay { pub overlay: PlayerOverlay }
     CloseOverlay
     SetNowPlayingTab { pub tab: NowPlayingTab }
@@ -94,6 +130,8 @@ pub enum Msg {
     ClearHistory
     // Themes & Settings
     SetSettingsTab { pub tab: SettingsTab }
+    OpenSettingsAt { pub tab: SettingsTab }
+    ShowAbout
     SetMapleTheme { pub theme: MapleTheme }
     ToggleDynamicTheme
     SetPageWidth { pub width: PageWidth }
@@ -101,9 +139,11 @@ pub enum Msg {
     ToggleReduceMotion
     SetLyricsFontScale { pub scale: f32 }
     SetStartupScreen { pub screen: Screen }
+    ToggleTrueShuffle
     ToggleGaplessPlayback
     ToggleAutoRadio
     ToggleLyricsEnabled
+    SetLyricsProvider { pub provider: LyricsProvider }
     ToggleLyricsSyllableFade
     ToggleAutoTranslateLyrics
     ToggleCompactMode
@@ -141,6 +181,7 @@ pub struct AppState {
     pub screen: Screen = .Home
     pub nav_stack: Vec<Screen> = []
     pub fwd_stack: Vec<Screen> = []
+    pub full_player_open: bool = false
     pub overlay: PlayerOverlay = .None
     pub now_playing_tab: NowPlayingTab = .Lyrics
     pub settings_tab: SettingsTab = .Playback
@@ -148,6 +189,14 @@ pub struct AppState {
     pub win_h: f32 = 820.0
     pub win_maximized: bool = false
     pub frameless_applied: bool = false
+    pub mouse_x: f32 = -1000.0
+    pub mouse_y: f32 = -1000.0
+    pub mouse_down: bool = false
+    pub scrubbing_timeline: bool = false
+    pub scrub_ratio: f32 = 0.0
+    pub pointer_hovered: bool = false
+    pub quick_picks_dir: i32 = 1
+    pub quick_picks_anim_gen: u64 = 0
     pub discord_connected: bool = false
     pub prefetched_song_id: str = ""
     pub prefetched_stream_url: str = ""
@@ -188,6 +237,20 @@ pub struct AppState {
     pub current_album: Option<AlbumDetail> = .None
     pub current_artist: Option<ArtistDetail> = .None
     pub current_playlist: Option<PlaylistDetail> = .None
+    pub playlist_loading_more: bool = false
+    pub playlist_visible_limit: u64 = 150
+    pub artist_release_filter: u8 = 0u8
+    pub artist_show_all_songs: bool = false
+    pub artist_show_full_bio: bool = false
+    pub details_song: Option<Song> = .None
+    pub disliked_song_ids: Set<str> = Set.new()
+
+    // Universal Right-Click Context Menu (Songs, Albums, Playlists, Artists!) & Hover Tracking
+    pub hovered_context: Option<ContextTarget> = .None
+    pub context_target: Option<ContextTarget> = .None
+    pub context_sub_playlists: bool = false
+    pub context_x: f32 = 240.0
+    pub context_y: f32 = 160.0
 
     // Library (Unified YouTube Music Cloud + On This Computer + Local SQLite)
     pub library_tab: LibraryTab = .Playlists
@@ -203,11 +266,14 @@ pub struct AppState {
 
     // Playback, Queue & Related
     pub queue: Vec<Song> = []
+    pub unshuffled_queue: Vec<Song> = []
     pub queue_index: u64 = 0
+    pub shuffle_nonce: u64 = 0
     pub playing_context: str = "Quick picks"
     pub current_song: Option<Song> = .None
     pub current_stream_url: str = ""
     pub audio_state: AudioState = .Stopped
+    pub paused_seek_dirty: bool = false
     pub position_ms: i64 = 0
     pub duration_ms: i64 = 0
     pub repeat_mode: RepeatMode = .Off
@@ -219,6 +285,7 @@ pub struct AppState {
 
     // Dynamic Word-by-Word Lyrics
     pub show_lyrics_translation: bool = false
+    pub active_lyrics_provider: LyricsProvider = .Auto
     pub lyrics_loading: bool = false
     pub lyrics: LyricsDoc = LyricsDoc {}
 
@@ -226,16 +293,24 @@ pub struct AppState {
     pub sleep_remaining_ms: i64 = 0
     pub sleep_last_tick_ms: i64 = 0
 
-    // Artwork GPU texture LRU pool (hard-capped at 96 x 128x128 slots = ~6 MB RAM total!) + 1 reusable 512x512 HD slot
+    // Artwork GPU texture true-LRU pool (160 x 160x160 = ~16 MB RAM max, canonical keys + active-frame lock!) + 1 reusable 512x512 HD slot
     pub art_textures: Map<str, ui.ImageId> = Map.new()
     pub art_lru_urls: Vec<str> = []
+    pub art_last_used: Map<str, u64> = Map.new()
     pub art_seeds: Map<str, RgbSeed> = Map.new()
     pub art_requested: Set<str> = Set.new()
+    pub art_fail_counts: Map<str, u8> = Map.new()
+    pub visible_missing_art: Vec<str> = []
     pub mosaic_seeds: Vec<RgbSeed> = []
     pub current_hd_art_url: str = ""
     pub current_hd_art_img: ui.ImageId = ui.ImageId.none()
+    pub frame_gen: u64 = 0
+    pub stream_retry_id: str = ""
 
-    // Toast & timing
+    // Session persistence & toast timing
+    pub last_cookie_rotate_sec: i64 = 0
+    pub last_session_save_sec: i64 = 0
+    pub is_demo_mode: bool = false
     pub toast_text: str = ""
     pub toast_ticks: u64 = 0
     pub tick_count: u64 = 0
@@ -259,6 +334,10 @@ pub fn song_is_liked(s: AppState, song_id: str) -> bool {
     false
 }
 
+pub fn song_is_disliked(s: AppState, song_id: str) -> bool {
+    s.disliked_song_ids.contains(song_id)
+}
+
 pub fn song_is_downloaded(s: AppState, song_id: str) -> bool {
     for ls in s.library_songs {
         if ls.id == song_id { return ls.downloaded }
@@ -268,5 +347,24 @@ pub fn song_is_downloaded(s: AppState, song_id: str) -> bool {
 
 pub fn art_id_for(s: AppState, url: str) -> ui.ImageId {
     if url.is_empty() { return ui.ImageId.none() }
-    s.art_textures.lookup(url) ?? ui.ImageId.none()
+    let key = canonical_art_key(url)
+    s.art_textures.lookup(key) ?? ui.ImageId.none()
+}
+
+/// Looks up the GPU texture for `url` using its canonical CDN key, touches its true-LRU generation
+/// so visible sidebar/queue/page icons are NEVER evicted, and queues missing visible icons automatically!
+pub fn art_id_or_queue(mut s: AppState, url: str) -> ui.ImageId {
+    if url.is_empty() { return ui.ImageId.none() }
+    let key = canonical_art_key(url)
+    if s.art_textures.lookup(key) is .Some(id) {
+        s.art_last_used.insert(key, s.frame_gen)
+        return id
+    }
+    if !s.art_requested.contains(key) && s.visible_missing_art.len() < 48 {
+        let fails = s.art_fail_counts.lookup(key) ?? 0u8
+        if fails < 3u8 {
+            s.visible_missing_art.push(url.clone())
+        }
+    }
+    ui.ImageId.none()
 }

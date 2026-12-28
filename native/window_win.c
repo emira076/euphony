@@ -29,6 +29,33 @@ static volatile LONG g_is_ambient = 0;
 static volatile LONG g_applied = 0;
 static volatile LONG g_nav_back_pending = 0;
 static volatile LONG g_nav_fwd_pending = 0;
+static ULONGLONG g_last_nav_tick = 0;
+static volatile LONG g_rclick_pending = 0;
+static volatile LONG g_rclick_x_x10 = 0;
+static volatile LONG g_rclick_y_x10 = 0;
+static volatile LONG g_mouse_x_x10 = -10000;
+static volatile LONG g_mouse_y_x10 = -10000;
+static volatile LONG g_lbutton_down = 0;
+static volatile LONG g_pointer_cursor = 0;
+
+// Middle-mouse auto-scroll state (click middle-mouse to toggle smooth fast scroll, or hold-drag!)
+#define IT_AUTOSCROLL_TIMER_ID 0x4555
+static bool g_autoscroll_active = false;
+static bool g_autoscroll_dragged = false;
+static int g_autoscroll_anchor_x = 0;
+static int g_autoscroll_anchor_y = 0;
+static int g_autoscroll_cur_x = 0;
+static int g_autoscroll_cur_y = 0;
+static bool g_in_synthetic_wheel = false;
+
+static void stop_autoscroll(HWND hwnd) {
+    if (g_autoscroll_active) {
+        g_autoscroll_active = false;
+        g_autoscroll_dragged = false;
+        KillTimer(hwnd, IT_AUTOSCROLL_TIMER_ID);
+        SetCursor(LoadCursorW(NULL, IDC_ARROW));
+    }
+}
 
 static float get_dpi_scale(HWND hwnd) {
     // Dynamically resolve GetDpiForWindow (Win10 1607+) so we stay compatible everywhere
@@ -130,26 +157,232 @@ static LRESULT CALLBACK frameless_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, L
 
         case WM_XBUTTONDOWN: {
             WORD xbtn = GET_XBUTTON_WPARAM(wParam);
+            ULONGLONG now = GetTickCount64();
             if (xbtn == XBUTTON1) {
-                InterlockedIncrement(&g_nav_back_pending);
+                if (now - g_last_nav_tick >= 120) {
+                    g_last_nav_tick = now;
+                    InterlockedExchange(&g_nav_back_pending, 1);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
                 return TRUE;
             } else if (xbtn == XBUTTON2) {
-                InterlockedIncrement(&g_nav_fwd_pending);
+                if (now - g_last_nav_tick >= 120) {
+                    g_last_nav_tick = now;
+                    InterlockedExchange(&g_nav_fwd_pending, 1);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
+                return TRUE;
+            }
+            break;
+        }
+
+        case WM_XBUTTONUP: {
+            // Consume XBUTTON up so DefWindowProcW does NOT synthesize a duplicate WM_APPCOMMAND!
+            WORD xbtn = GET_XBUTTON_WPARAM(wParam);
+            if (xbtn == XBUTTON1 || xbtn == XBUTTON2) {
                 return TRUE;
             }
             break;
         }
 
         case WM_APPCOMMAND: {
+            // Only handle non-mouse browser back/forward keys (mouse XBUTTONs are handled above without double-firing)
+            if (GET_DEVICE_LPARAM(lParam) == FAPPCOMMAND_MOUSE) {
+                UINT cmd = GET_APPCOMMAND_LPARAM(lParam);
+                if (cmd == APPCOMMAND_BROWSER_BACKWARD || cmd == APPCOMMAND_BROWSER_FORWARD) {
+                    return TRUE;
+                }
+                break;
+            }
             UINT cmd = GET_APPCOMMAND_LPARAM(lParam);
+            ULONGLONG now = GetTickCount64();
             if (cmd == APPCOMMAND_BROWSER_BACKWARD) {
-                InterlockedIncrement(&g_nav_back_pending);
+                if (now - g_last_nav_tick >= 120) {
+                    g_last_nav_tick = now;
+                    InterlockedExchange(&g_nav_back_pending, 1);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
                 return TRUE;
             } else if (cmd == APPCOMMAND_BROWSER_FORWARD) {
-                InterlockedIncrement(&g_nav_fwd_pending);
+                if (now - g_last_nav_tick >= 120) {
+                    g_last_nav_tick = now;
+                    InterlockedExchange(&g_nav_fwd_pending, 1);
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
                 return TRUE;
             }
             break;
+        }
+
+        case WM_MOUSEMOVE: {
+            float scale = get_dpi_scale(hwnd);
+            if (scale <= 0.1f) scale = 1.0f;
+            int px = GET_X_LPARAM(lParam);
+            int py = GET_Y_LPARAM(lParam);
+            InterlockedExchange(&g_mouse_x_x10, (LONG)((float)px / scale * 10.0f));
+            InterlockedExchange(&g_mouse_y_x10, (LONG)((float)py / scale * 10.0f));
+            if (g_autoscroll_active) {
+                g_autoscroll_cur_x = px;
+                g_autoscroll_cur_y = py;
+                int dy = py - g_autoscroll_anchor_y;
+                if (dy > 14 || dy < -14) g_autoscroll_dragged = true;
+            }
+            break;
+        }
+
+        case WM_LBUTTONDOWN: {
+            if (g_autoscroll_active) {
+                stop_autoscroll(hwnd);
+                return 0;
+            }
+            float scale = get_dpi_scale(hwnd);
+            if (scale <= 0.1f) scale = 1.0f;
+            InterlockedExchange(&g_mouse_x_x10, (LONG)((float)GET_X_LPARAM(lParam) / scale * 10.0f));
+            InterlockedExchange(&g_mouse_y_x10, (LONG)((float)GET_Y_LPARAM(lParam) / scale * 10.0f));
+            InterlockedExchange(&g_lbutton_down, 1);
+            break;
+        }
+
+        case WM_LBUTTONUP: {
+            InterlockedExchange(&g_lbutton_down, 0);
+            break;
+        }
+
+        case WM_MBUTTONDOWN: {
+            if (g_autoscroll_active) {
+                stop_autoscroll(hwnd);
+            } else {
+                g_autoscroll_active = true;
+                g_autoscroll_dragged = false;
+                g_autoscroll_anchor_x = GET_X_LPARAM(lParam);
+                g_autoscroll_anchor_y = GET_Y_LPARAM(lParam);
+                g_autoscroll_cur_x = g_autoscroll_anchor_x;
+                g_autoscroll_cur_y = g_autoscroll_anchor_y;
+                SetTimer(hwnd, IT_AUTOSCROLL_TIMER_ID, 16, NULL);
+                SetCursor(LoadCursorW(NULL, IDC_SIZENS));
+            }
+            return 0;
+        }
+
+        case WM_MBUTTONUP: {
+            // If the user held middle mouse and dragged away from anchor, release stops scrolling cleanly
+            if (g_autoscroll_active && g_autoscroll_dragged) {
+                stop_autoscroll(hwnd);
+            }
+            return 0;
+        }
+
+        case WM_TIMER: {
+            if (wParam == IT_AUTOSCROLL_TIMER_ID && g_autoscroll_active) {
+                int dy = g_autoscroll_cur_y - g_autoscroll_anchor_y;
+                int abs_dy = dy < 0 ? -dy : dy;
+                if (abs_dy > 12) {
+                    // Non-linear smooth velocity curve: gentle near anchor, blazing fast further away!
+                    double norm = (double)(abs_dy - 12);
+                    double mag = norm * 2.4 + (norm * norm) * 0.015;
+                    if (mag > 2200.0) mag = 2200.0;
+                    int delta = (int)(dy > 0 ? -mag : mag);
+                    POINT pt = { g_autoscroll_anchor_x, g_autoscroll_anchor_y };
+                    ClientToScreen(hwnd, &pt);
+                    WPARAM wp = MAKEWPARAM(0, (SHORT)delta);
+                    LPARAM lp = MAKELPARAM(pt.x, pt.y);
+                    g_in_synthetic_wheel = true;
+                    if (g_orig_proc) {
+                        CallWindowProcW(g_orig_proc, hwnd, WM_MOUSEWHEEL, wp, lp);
+                    }
+                    g_in_synthetic_wheel = false;
+                }
+                return 0;
+            }
+            break;
+        }
+
+        case WM_MOUSEWHEEL: {
+            if (!g_in_synthetic_wheel && g_orig_proc) {
+                // Boost sluggish default wheel scroll by 2.6x so browsing playlists & Home feels effortless!
+                short raw_delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                int boosted = (int)((float)raw_delta * 2.6f);
+                if (boosted > 12000) boosted = 12000;
+                if (boosted < -12000) boosted = -12000;
+                WPARAM new_wp = MAKEWPARAM(GET_KEYSTATE_WPARAM(wParam), (SHORT)boosted);
+                return CallWindowProcW(g_orig_proc, hwnd, msg, new_wp, lParam);
+            }
+            break;
+        }
+
+        case WM_SETCURSOR: {
+            if (LOWORD(lParam) == HTCLIENT) {
+                if (g_autoscroll_active) {
+                    SetCursor(LoadCursorW(NULL, IDC_SIZENS));
+                    return TRUE;
+                }
+                if (InterlockedCompareExchange(&g_pointer_cursor, 0, 0) != 0) {
+                    SetCursor(LoadCursorW(NULL, IDC_HAND));
+                    return TRUE;
+                }
+                SetCursor(LoadCursorW(NULL, IDC_ARROW));
+                return TRUE;
+            }
+            break;
+        }
+
+        case WM_KEYDOWN: {
+            if (wParam == VK_ESCAPE && g_autoscroll_active) {
+                stop_autoscroll(hwnd);
+                return 0;
+            }
+            break;
+        }
+
+        case WM_KILLFOCUS: {
+            stop_autoscroll(hwnd);
+            InterlockedExchange(&g_lbutton_down, 0);
+            break;
+        }
+
+        case WM_RBUTTONDOWN: {
+            if (g_autoscroll_active) {
+                stop_autoscroll(hwnd);
+                return 0;
+            }
+            // Forward mouse position & wake UI loop on right-down so hovered_song is 100% fresh before WM_RBUTTONUP!
+            float scale = get_dpi_scale(hwnd);
+            if (scale <= 0.1f) scale = 1.0f;
+            float lx = (float)GET_X_LPARAM(lParam) / scale;
+            float ly = (float)GET_Y_LPARAM(lParam) / scale;
+            InterlockedExchange(&g_mouse_x_x10, (LONG)(lx * 10.0f));
+            InterlockedExchange(&g_mouse_y_x10, (LONG)(ly * 10.0f));
+            if (g_orig_proc) {
+                CallWindowProcW(g_orig_proc, hwnd, WM_MOUSEMOVE, 0, lParam);
+            }
+            InvalidateRect(hwnd, NULL, FALSE);
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+            return 0;
+        }
+
+        case WM_RBUTTONUP: {
+            if (g_autoscroll_active) {
+                stop_autoscroll(hwnd);
+                return 0;
+            }
+            float scale = get_dpi_scale(hwnd);
+            if (scale <= 0.1f) scale = 1.0f;
+            float lx = (float)GET_X_LPARAM(lParam) / scale;
+            float ly = (float)GET_Y_LPARAM(lParam) / scale;
+            InterlockedExchange(&g_mouse_x_x10, (LONG)(lx * 10.0f));
+            InterlockedExchange(&g_mouse_y_x10, (LONG)(ly * 10.0f));
+            InterlockedExchange(&g_rclick_x_x10, (LONG)(lx * 10.0f));
+            InterlockedExchange(&g_rclick_y_x10, (LONG)(ly * 10.0f));
+            InterlockedExchange(&g_rclick_pending, 1);
+            // Immediately wake the Blood event loop so right-click opens on millisecond 0!
+            InvalidateRect(hwnd, NULL, FALSE);
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+            return 0;
+        }
+
+        case WM_CONTEXTMENU: {
+            // Suppress default Windows system menu on client area so our custom Maple menu handles it cleanly
+            return 0;
         }
 
         default:
@@ -237,13 +470,75 @@ void it_win_close(void) {
 }
 
 int32_t it_win_poll_nav(void) {
-    if (InterlockedCompareExchange(&g_nav_back_pending, 0, 0) > 0) {
-        InterlockedDecrement(&g_nav_back_pending);
+    if (InterlockedExchange(&g_nav_back_pending, 0) != 0) {
         return -1;
     }
-    if (InterlockedCompareExchange(&g_nav_fwd_pending, 0, 0) > 0) {
-        InterlockedDecrement(&g_nav_fwd_pending);
+    if (InterlockedExchange(&g_nav_fwd_pending, 0) != 0) {
         return 1;
     }
     return 0;
+}
+
+int32_t it_win_take_rclick(void) {
+    return InterlockedExchange(&g_rclick_pending, 0) != 0 ? 1 : 0;
+}
+
+float it_win_rclick_x(void) {
+    return (float)InterlockedCompareExchange(&g_rclick_x_x10, 0, 0) / 10.0f;
+}
+
+float it_win_rclick_y(void) {
+    return (float)InterlockedCompareExchange(&g_rclick_y_x10, 0, 0) / 10.0f;
+}
+
+float it_win_mouse_x(void) {
+    return (float)InterlockedCompareExchange(&g_mouse_x_x10, -10000, -10000) / 10.0f;
+}
+
+float it_win_mouse_y(void) {
+    return (float)InterlockedCompareExchange(&g_mouse_y_x10, -10000, -10000) / 10.0f;
+}
+
+int32_t it_win_mouse_down(void) {
+    return InterlockedCompareExchange(&g_lbutton_down, 0, 0) != 0 ? 1 : 0;
+}
+
+void it_win_set_pointer_cursor(int32_t hand) {
+    LONG prev = InterlockedExchange(&g_pointer_cursor, hand ? 1 : 0);
+    if (prev != (hand ? 1 : 0) && g_hwnd && IsWindow(g_hwnd) && !g_autoscroll_active) {
+        SetCursor(LoadCursorW(NULL, hand ? IDC_HAND : IDC_ARROW));
+    }
+}
+
+int32_t it_win_copy_text(const char *ptr, size_t len) {
+    if (!ptr || len == 0) return 0;
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, ptr, (int)len, NULL, 0);
+    if (wlen <= 0) return 0;
+    HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, (size_t)(wlen + 1) * sizeof(wchar_t));
+    if (!hmem) return 0;
+    wchar_t *wbuf = (wchar_t *)GlobalLock(hmem);
+    if (!wbuf) {
+        GlobalFree(hmem);
+        return 0;
+    }
+    MultiByteToWideChar(CP_UTF8, 0, ptr, (int)len, wbuf, wlen);
+    wbuf[wlen] = 0;
+    GlobalUnlock(hmem);
+    if (!OpenClipboard(g_hwnd)) {
+        GlobalFree(hmem);
+        return 0;
+    }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_UNICODETEXT, hmem)) {
+        CloseClipboard();
+        GlobalFree(hmem);
+        return 0;
+    }
+    CloseClipboard();
+    return 1;
+}
+
+void it_win_trim_memory(void) {
+    // Safely trims cold startup/shader/decoder pages out of physical RAM (equivalent to EmptyWorkingSet)
+    SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1, 0);
 }

@@ -1,92 +1,150 @@
 namespace innertune
 
+/// Bubbly, friendly rounded stroke helper (Apple/Maple visual craft — soft plump round caps & generous weight!).
 priv fn st_round(ink: ui.Color, w: f32) -> ui.canvas.StrokeStyle {
-    // Slightly bolder, crisper minimum stroke weight so all icons feel pronounced at every DPI
-    let eff_w = std.num.max<f32>(w * 1.16, 1.65)
+    let eff_w = std.num.max<f32>(w * 1.28, 1.95)
     ui.canvas.StrokeStyle { width: eff_w, ink, caps: ui.CAP_ROUND }
+}
+
+/// Draws a soft filled circle dot using a round-capped micro-segment (ultra-crisp GPU SDF!).
+priv fn dot(mut c: ui.canvas.Ctx, x: f32, y: f32, diam: f32, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: diam, ink, caps: ui.CAP_ROUND }
+    c.line(pt(x, y), pt(x + 0.01, y), st)
+}
+
+/// Draws a bubbly rounded rectangle outline with soft corner arcs!
+priv fn rrect_stroke(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, st: ui.canvas.StrokeStyle) {
+    c.line(pt(x0 + r, y0), pt(x1 - r, y0), st)
+    c.line(pt(x1, y0 + r), pt(x1, y1 - r), st)
+    c.line(pt(x1 - r, y1), pt(x0 + r, y1), st)
+    c.line(pt(x0, y1 - r), pt(x0, y0 + r), st)
+    c.arc(pt(x1 - r, y0 + r), r, -1.5708, 0.0, st)
+    c.arc(pt(x1 - r, y1 - r), r, 0.0, 1.5708, st)
+    c.arc(pt(x0 + r, y1 - r), r, 1.5708, 3.1416, st)
+    c.arc(pt(x0 + r, y0 + r), r, 3.1416, 4.7124, st)
 }
 
 priv fn pt(x: f32, y: f32) -> ui.canvas.Pt {
     ui.canvas.Pt.new(x, y)
 }
 
+/// Bubbly rounded Play triangle (soft round-capped edges + solid core = unmistakable Apple Music feel!).
 pub fn icon_play<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        c.tri_solid(pt(s * 0.30, s * 0.20), pt(s * 0.80, s * 0.50), pt(s * 0.30, s * 0.80), ink, 0u32)
+        let p0 = pt(s * 0.32, s * 0.23)
+        let p1 = pt(s * 0.78, s * 0.50)
+        let p2 = pt(s * 0.32, s * 0.77)
+        c.tri_solid(p0, p1, p2, ink, 0u32)
+        let rim = ui.canvas.StrokeStyle { width: std.num.max<f32>(s * 0.12, 2.0), ink, caps: ui.CAP_ROUND }
+        c.line(p0, p1, rim)
+        c.line(p1, p2, rim)
+        c.line(p2, p0, rim)
     }
 }
 
+/// Plump twin rounded capsule pills for Pause.
 pub fn icon_pause<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.16)
-        c.line(pt(s * 0.35, s * 0.24), pt(s * 0.35, s * 0.76), st)
-        c.line(pt(s * 0.65, s * 0.24), pt(s * 0.65, s * 0.76), st)
+        let st = ui.canvas.StrokeStyle { width: std.num.max<f32>(s * 0.21, 3.2), ink, caps: ui.CAP_ROUND }
+        c.line(pt(s * 0.34, s * 0.26), pt(s * 0.34, s * 0.74), st)
+        c.line(pt(s * 0.66, s * 0.26), pt(s * 0.66, s * 0.74), st)
     }
 }
 
+/// Bubbly rounded Skip Next.
 pub fn icon_next<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        c.tri_solid(pt(s * 0.22, s * 0.24), pt(s * 0.62, s * 0.50), pt(s * 0.22, s * 0.76), ink, 0u32)
-        c.line(pt(s * 0.74, s * 0.25), pt(s * 0.74, s * 0.75), st_round(ink, s * 0.10))
+        let p0 = pt(s * 0.24, s * 0.27)
+        let p1 = pt(s * 0.60, s * 0.50)
+        let p2 = pt(s * 0.24, s * 0.73)
+        c.tri_solid(p0, p1, p2, ink, 0u32)
+        let rim = ui.canvas.StrokeStyle { width: std.num.max<f32>(s * 0.11, 1.8), ink, caps: ui.CAP_ROUND }
+        c.line(p0, p1, rim)
+        c.line(p1, p2, rim)
+        c.line(p2, p0, rim)
+        let bar = ui.canvas.StrokeStyle { width: std.num.max<f32>(s * 0.14, 2.3), ink, caps: ui.CAP_ROUND }
+        c.line(pt(s * 0.76, s * 0.26), pt(s * 0.76, s * 0.74), bar)
     }
 }
 
+/// Bubbly rounded Skip Previous.
 pub fn icon_prev<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        c.line(pt(s * 0.26, s * 0.25), pt(s * 0.26, s * 0.75), st_round(ink, s * 0.10))
-        c.tri_solid(pt(s * 0.78, s * 0.24), pt(s * 0.38, s * 0.50), pt(s * 0.78, s * 0.76), ink, 0u32)
+        let bar = ui.canvas.StrokeStyle { width: std.num.max<f32>(s * 0.14, 2.3), ink, caps: ui.CAP_ROUND }
+        c.line(pt(s * 0.24, s * 0.26), pt(s * 0.24, s * 0.74), bar)
+        let p0 = pt(s * 0.76, s * 0.27)
+        let p1 = pt(s * 0.40, s * 0.50)
+        let p2 = pt(s * 0.76, s * 0.73)
+        c.tri_solid(p0, p1, p2, ink, 0u32)
+        let rim = ui.canvas.StrokeStyle { width: std.num.max<f32>(s * 0.11, 1.8), ink, caps: ui.CAP_ROUND }
+        c.line(p0, p1, rim)
+        c.line(p1, p2, rim)
+        c.line(p2, p0, rim)
     }
 }
 
+/// Lush symmetrical bubbly Heart (twin plump circular lobes + soft rounded point!).
 pub fn icon_heart<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color, filled: bool) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.09)
         if filled {
-            c.tri_solid(pt(s * 0.14, s * 0.42), pt(s * 0.86, s * 0.42), pt(s * 0.50, s * 0.85), ink, 0u32)
-            c.tri_solid(pt(s * 0.14, s * 0.42), pt(s * 0.32, s * 0.20), pt(s * 0.50, s * 0.42), ink, 0u32)
-            c.tri_solid(pt(s * 0.50, s * 0.42), pt(s * 0.68, s * 0.20), pt(s * 0.86, s * 0.42), ink, 0u32)
-            c.line(pt(s * 0.31, s * 0.35), pt(s * 0.35, s * 0.35), st_round(ink, s * 0.25))
-            c.line(pt(s * 0.65, s * 0.35), pt(s * 0.69, s * 0.35), st_round(ink, s * 0.25))
+            dot(mut c, s * 0.34, s * 0.38, s * 0.37, ink)
+            dot(mut c, s * 0.66, s * 0.38, s * 0.37, ink)
+            c.tri_solid(pt(s * 0.17, s * 0.44), pt(s * 0.83, s * 0.44), pt(s * 0.50, s * 0.82), ink, 0u32)
+            let rim = ui.canvas.StrokeStyle { width: std.num.max<f32>(s * 0.09, 1.6), ink, caps: ui.CAP_ROUND }
+            c.line(pt(s * 0.19, s * 0.46), pt(s * 0.50, s * 0.80), rim)
+            c.line(pt(s * 0.81, s * 0.46), pt(s * 0.50, s * 0.80), rim)
         } else {
-            c.arc(pt(s * 0.35, s * 0.38), s * 0.16, 2.7, 6.28, st)
-            c.arc(pt(s * 0.65, s * 0.38), s * 0.16, 3.14, 6.7, st)
-            c.line(pt(s * 0.20, s * 0.46), pt(s * 0.50, s * 0.80), st)
-            c.line(pt(s * 0.80, s * 0.46), pt(s * 0.50, s * 0.80), st)
+            let st = st_round(ink, s * 0.092)
+            c.arc(pt(s * 0.34, s * 0.38), s * 0.17, 2.55, 6.28, st)
+            c.arc(pt(s * 0.66, s * 0.38), s * 0.17, 3.14, 6.87, st)
+            c.line(pt(s * 0.19, s * 0.47), pt(s * 0.50, s * 0.80), st)
+            c.line(pt(s * 0.81, s * 0.47), pt(s * 0.50, s * 0.80), st)
         }
     }
 }
 
+/// Plump bubbly magnifying glass with soft subtle tinted glass fill.
 pub fn icon_search<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.095)
-        c.arc(pt(s * 0.44, s * 0.44), s * 0.23, 0.0, 6.283, st)
-        c.line(pt(s * 0.61, s * 0.61), pt(s * 0.82, s * 0.82), st)
+        dot(mut c, s * 0.44, s * 0.44, s * 0.42, ink.with_alpha(0.14))
+        let st = st_round(ink, s * 0.096)
+        c.arc(pt(s * 0.44, s * 0.44), s * 0.24, 0.0, 6.283, st)
+        c.line(pt(s * 0.62, s * 0.62), pt(s * 0.82, s * 0.82), st_round(ink, s * 0.12))
     }
 }
 
+/// Plump, bubbly 8-tooth Settings Gear (unmistakable at every size!).
 pub fn icon_settings<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.09)
-        c.arc(pt(s * 0.50, s * 0.50), s * 0.15, 0.0, 6.283, st)
-        c.arc(pt(s * 0.50, s * 0.50), s * 0.31, 0.0, 6.283, st_round(ink, s * 0.075))
-        c.line(pt(s * 0.50, s * 0.10), pt(s * 0.50, s * 0.20), st)
-        c.line(pt(s * 0.50, s * 0.80), pt(s * 0.50, s * 0.90), st)
-        c.line(pt(s * 0.10, s * 0.50), pt(s * 0.20, s * 0.50), st)
-        c.line(pt(s * 0.80, s * 0.50), pt(s * 0.90, s * 0.50), st)
+        let st = st_round(ink, s * 0.092)
+        let tooth = ui.canvas.StrokeStyle { width: std.num.max<f32>(s * 0.17, 2.8), ink, caps: ui.CAP_ROUND }
+        // Subtle soft bubble fill inside gear body
+        dot(mut c, s * 0.50, s * 0.50, s * 0.48, ink.with_alpha(0.14))
+        c.arc(pt(s * 0.50, s * 0.50), s * 0.12, 0.0, 6.283, st)
+        c.arc(pt(s * 0.50, s * 0.50), s * 0.27, 0.0, 6.283, st_round(ink, s * 0.10))
+        // 8 plump rounded gear cogs
+        c.line(pt(s * 0.50, s * 0.14), pt(s * 0.50, s * 0.21), tooth)
+        c.line(pt(s * 0.50, s * 0.79), pt(s * 0.50, s * 0.86), tooth)
+        c.line(pt(s * 0.14, s * 0.50), pt(s * 0.21, s * 0.50), tooth)
+        c.line(pt(s * 0.79, s * 0.50), pt(s * 0.86, s * 0.50), tooth)
+        c.line(pt(s * 0.24, s * 0.24), pt(s * 0.30, s * 0.30), tooth)
+        c.line(pt(s * 0.76, s * 0.24), pt(s * 0.70, s * 0.30), tooth)
+        c.line(pt(s * 0.24, s * 0.76), pt(s * 0.30, s * 0.70), tooth)
+        c.line(pt(s * 0.76, s * 0.76), pt(s * 0.70, s * 0.70), tooth)
     }
 }
 
 pub fn icon_chevron_left<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.10)
+        let st = st_round(ink, s * 0.105)
         c.line(pt(s * 0.62, s * 0.24), pt(s * 0.36, s * 0.50), st)
         c.line(pt(s * 0.36, s * 0.50), pt(s * 0.62, s * 0.76), st)
     }
@@ -95,205 +153,262 @@ pub fn icon_chevron_left<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.
 pub fn icon_chevron_right<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.10)
+        let st = st_round(ink, s * 0.105)
         c.line(pt(s * 0.38, s * 0.24), pt(s * 0.64, s * 0.50), st)
         c.line(pt(s * 0.64, s * 0.50), pt(s * 0.38, s * 0.76), st)
     }
 }
 
+/// Cozy bubbly Home icon with soft rounded roof, walls & pill door accent!
 pub fn icon_home<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.09)
-        c.line(pt(s * 0.18, s * 0.48), pt(s * 0.50, s * 0.20), st)
-        c.line(pt(s * 0.50, s * 0.20), pt(s * 0.82, s * 0.48), st)
-        c.line(pt(s * 0.26, s * 0.44), pt(s * 0.26, s * 0.80), st)
-        c.line(pt(s * 0.74, s * 0.44), pt(s * 0.74, s * 0.80), st)
-        c.line(pt(s * 0.26, s * 0.80), pt(s * 0.74, s * 0.80), st)
+        let st = st_round(ink, s * 0.095)
+        // Soft tinted interior fill so Home pops in the sidebar!
+        c.tri_solid(pt(s * 0.20, s * 0.47), pt(s * 0.50, s * 0.21), pt(s * 0.80, s * 0.47), ink.with_alpha(0.18), 0u32)
+        c.tri_solid(pt(s * 0.26, s * 0.47), pt(s * 0.74, s * 0.47), pt(s * 0.74, s * 0.80), ink.with_alpha(0.16), 0u32)
+        c.tri_solid(pt(s * 0.26, s * 0.47), pt(s * 0.74, s * 0.80), pt(s * 0.26, s * 0.80), ink.with_alpha(0.16), 0u32)
+        c.line(pt(s * 0.17, s * 0.47), pt(s * 0.50, s * 0.20), st)
+        c.line(pt(s * 0.50, s * 0.20), pt(s * 0.83, s * 0.47), st)
+        c.line(pt(s * 0.26, s * 0.45), pt(s * 0.26, s * 0.74), st)
+        c.line(pt(s * 0.74, s * 0.45), pt(s * 0.74, s * 0.74), st)
+        c.arc(pt(s * 0.33, s * 0.74), s * 0.07, 1.5708, 3.1416, st)
+        c.arc(pt(s * 0.67, s * 0.74), s * 0.07, 0.0, 1.5708, st)
+        c.line(pt(s * 0.33, s * 0.81), pt(s * 0.67, s * 0.81), st)
+        // Cute rounded inner doorway pill
+        c.line(pt(s * 0.50, s * 0.60), pt(s * 0.50, s * 0.79), st_round(ink, s * 0.11))
     }
 }
 
+/// Bubbly Compass Explore icon with solid diamond needle & soft globe tint!
 pub fn icon_explore<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.085)
+        dot(mut c, s * 0.50, s * 0.50, s * 0.66, ink.with_alpha(0.14))
+        let st = st_round(ink, s * 0.090)
         c.arc(pt(s * 0.50, s * 0.50), s * 0.34, 0.0, 6.283, st)
-        c.line(pt(s * 0.38, s * 0.62), pt(s * 0.62, s * 0.38), st)
-        c.line(pt(s * 0.46, s * 0.46), pt(s * 0.54, s * 0.54), st)
+        // Filled bubbly compass diamond needle
+        c.tri_solid(pt(s * 0.65, s * 0.35), pt(s * 0.44, s * 0.44), pt(s * 0.56, s * 0.56), ink, 0u32)
+        c.tri_solid(pt(s * 0.35, s * 0.65), pt(s * 0.44, s * 0.44), pt(s * 0.56, s * 0.56), ink.with_alpha(0.55), 0u32)
+        dot(mut c, s * 0.50, s * 0.50, s * 0.10, ink)
     }
 }
 
+/// Chunky bubbly Library shelves (rounded capsule spines!).
 pub fn icon_library<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.09)
-        c.line(pt(s * 0.24, s * 0.22), pt(s * 0.24, s * 0.78), st)
-        c.line(pt(s * 0.46, s * 0.22), pt(s * 0.46, s * 0.78), st)
-        c.line(pt(s * 0.66, s * 0.24), pt(s * 0.78, s * 0.78), st)
+        let spine = ui.canvas.StrokeStyle { width: std.num.max<f32>(s * 0.13, 2.3), ink, caps: ui.CAP_ROUND }
+        c.line(pt(s * 0.23, s * 0.24), pt(s * 0.23, s * 0.76), spine)
+        c.line(pt(s * 0.46, s * 0.22), pt(s * 0.46, s * 0.76), spine)
+        c.line(pt(s * 0.65, s * 0.27), pt(s * 0.78, s * 0.75), spine)
     }
 }
 
+/// Bubbly rounded Desktop Monitor ("On this computer").
 pub fn icon_computer<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.085)
-        c.line(pt(s * 0.18, s * 0.24), pt(s * 0.82, s * 0.24), st)
-        c.line(pt(s * 0.82, s * 0.24), pt(s * 0.82, s * 0.66), st)
-        c.line(pt(s * 0.82, s * 0.66), pt(s * 0.18, s * 0.66), st)
-        c.line(pt(s * 0.18, s * 0.66), pt(s * 0.18, s * 0.24), st)
-        c.line(pt(s * 0.50, s * 0.66), pt(s * 0.50, s * 0.80), st)
-        c.line(pt(s * 0.34, s * 0.80), pt(s * 0.66, s * 0.80), st)
+        let st = st_round(ink, s * 0.088)
+        c.tri_solid(pt(s * 0.20, s * 0.26), pt(s * 0.80, s * 0.26), pt(s * 0.80, s * 0.62), ink.with_alpha(0.14), 0u32)
+        c.tri_solid(pt(s * 0.20, s * 0.26), pt(s * 0.80, s * 0.62), pt(s * 0.20, s * 0.62), ink.with_alpha(0.14), 0u32)
+        rrect_stroke(mut c, s * 0.17, s * 0.22, s * 0.83, s * 0.65, s * 0.10, st)
+        c.line(pt(s * 0.50, s * 0.66), pt(s * 0.50, s * 0.80), st_round(ink, s * 0.10))
+        c.line(pt(s * 0.34, s * 0.81), pt(s * 0.66, s * 0.81), st_round(ink, s * 0.10))
     }
 }
 
+/// Plump bubbly Pin icon.
 pub fn icon_pin<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.085)
-        c.line(pt(s * 0.34, s * 0.22), pt(s * 0.66, s * 0.22), st)
-        c.line(pt(s * 0.40, s * 0.22), pt(s * 0.34, s * 0.54), st)
-        c.line(pt(s * 0.60, s * 0.22), pt(s * 0.66, s * 0.54), st)
-        c.line(pt(s * 0.28, s * 0.54), pt(s * 0.72, s * 0.54), st)
-        c.line(pt(s * 0.50, s * 0.54), pt(s * 0.50, s * 0.84), st)
+        let st = st_round(ink, s * 0.090)
+        c.tri_solid(pt(s * 0.37, s * 0.24), pt(s * 0.63, s * 0.24), pt(s * 0.69, s * 0.54), ink.with_alpha(0.22), 0u32)
+        c.tri_solid(pt(s * 0.37, s * 0.24), pt(s * 0.69, s * 0.54), pt(s * 0.31, s * 0.54), ink.with_alpha(0.22), 0u32)
+        c.line(pt(s * 0.33, s * 0.23), pt(s * 0.67, s * 0.23), st_round(ink, s * 0.10))
+        c.line(pt(s * 0.39, s * 0.25), pt(s * 0.33, s * 0.54), st)
+        c.line(pt(s * 0.61, s * 0.25), pt(s * 0.67, s * 0.54), st)
+        c.line(pt(s * 0.26, s * 0.55), pt(s * 0.74, s * 0.55), st_round(ink, s * 0.10))
+        c.line(pt(s * 0.50, s * 0.56), pt(s * 0.50, s * 0.84), st)
     }
 }
 
+/// Plump bubbly Music Note with solid circular notehead & chunky beam!
 pub fn icon_music_note<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.09)
-        c.line(pt(s * 0.46, s * 0.22), pt(s * 0.46, s * 0.72), st)
-        c.line(pt(s * 0.46, s * 0.22), pt(s * 0.74, s * 0.28), st_round(ink, s * 0.11))
-        c.arc(pt(s * 0.36, s * 0.72), s * 0.11, 0.0, 6.283, st_round(ink, s * 0.12))
+        let st = st_round(ink, s * 0.095)
+        c.line(pt(s * 0.45, s * 0.24), pt(s * 0.45, s * 0.71), st)
+        c.line(pt(s * 0.45, s * 0.24), pt(s * 0.76, s * 0.29), ui.canvas.StrokeStyle { width: std.num.max<f32>(s * 0.14, 2.4), ink, caps: ui.CAP_ROUND })
+        c.line(pt(s * 0.76, s * 0.29), pt(s * 0.76, s * 0.45), st)
+        dot(mut c, s * 0.34, s * 0.72, s * 0.28, ink)
     }
 }
 
+/// Bubbly Queue / Playlist icon with chunky rounded bars + rounded mini play triangle.
 pub fn icon_playlist<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.09)
-        c.line(pt(s * 0.18, s * 0.30), pt(s * 0.76, s * 0.30), st)
-        c.line(pt(s * 0.18, s * 0.52), pt(s * 0.76, s * 0.52), st)
-        c.line(pt(s * 0.18, s * 0.74), pt(s * 0.52, s * 0.74), st)
-        c.tri_solid(pt(s * 0.64, s * 0.62), pt(s * 0.84, s * 0.74), pt(s * 0.64, s * 0.86), ink, 0u32)
+        let st = st_round(ink, s * 0.096)
+        c.line(pt(s * 0.18, s * 0.29), pt(s * 0.78, s * 0.29), st)
+        c.line(pt(s * 0.18, s * 0.51), pt(s * 0.78, s * 0.51), st)
+        c.line(pt(s * 0.18, s * 0.73), pt(s * 0.50, s * 0.73), st)
+        let p0 = pt(s * 0.63, s * 0.62)
+        let p1 = pt(s * 0.84, s * 0.73)
+        let p2 = pt(s * 0.63, s * 0.84)
+        c.tri_solid(p0, p1, p2, ink, 0u32)
+        let rim = ui.canvas.StrokeStyle { width: std.num.max<f32>(s * 0.07, 1.4), ink, caps: ui.CAP_ROUND }
+        c.line(p0, p1, rim); c.line(p1, p2, rim); c.line(p2, p0, rim)
     }
 }
 
+/// Bubbly History Clock with soft dial tint & center pivot dot.
 pub fn icon_history<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.088)
-        c.arc(pt(s * 0.50, s * 0.50), s * 0.32, 0.3, 5.9, st)
-        c.line(pt(s * 0.50, s * 0.32), pt(s * 0.50, s * 0.52), st)
-        c.line(pt(s * 0.50, s * 0.52), pt(s * 0.66, s * 0.60), st)
+        dot(mut c, s * 0.50, s * 0.50, s * 0.62, ink.with_alpha(0.14))
+        let st = st_round(ink, s * 0.092)
+        c.arc(pt(s * 0.50, s * 0.50), s * 0.33, 0.25, 5.95, st)
+        c.line(pt(s * 0.50, s * 0.31), pt(s * 0.50, s * 0.52), st)
+        c.line(pt(s * 0.50, s * 0.52), pt(s * 0.66, s * 0.61), st)
+        dot(mut c, s * 0.50, s * 0.52, s * 0.10, ink)
     }
 }
 
+/// Bubbly Shuffle with smooth crossing strokes & crisp arrowheads.
 pub fn icon_shuffle<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.09)
+        let st = st_round(ink, s * 0.095)
         c.line(pt(s * 0.18, s * 0.30), pt(s * 0.80, s * 0.72), st)
         c.line(pt(s * 0.18, s * 0.72), pt(s * 0.80, s * 0.30), st)
-        c.line(pt(s * 0.68, s * 0.24), pt(s * 0.82, s * 0.30), st)
-        c.line(pt(s * 0.68, s * 0.78), pt(s * 0.82, s * 0.72), st)
+        c.line(pt(s * 0.67, s * 0.23), pt(s * 0.82, s * 0.30), st)
+        c.line(pt(s * 0.74, s * 0.43), pt(s * 0.82, s * 0.30), st)
+        c.line(pt(s * 0.67, s * 0.79), pt(s * 0.82, s * 0.72), st)
+        c.line(pt(s * 0.74, s * 0.59), pt(s * 0.82, s * 0.72), st)
     }
 }
 
+/// Bubbly rounded Repeat arrows loop (unmistakable twin directional arrowheads!).
 pub fn icon_repeat<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color, one: bool) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.09)
-        c.line(pt(s * 0.22, s * 0.30), pt(s * 0.78, s * 0.30), st)
-        c.line(pt(s * 0.78, s * 0.30), pt(s * 0.78, s * 0.54), st)
-        c.line(pt(s * 0.78, s * 0.70), pt(s * 0.22, s * 0.70), st)
-        c.line(pt(s * 0.22, s * 0.70), pt(s * 0.22, s * 0.46), st)
+        let st = st_round(ink, s * 0.092)
+        // Top path -> right arrowhead
+        c.line(pt(s * 0.20, s * 0.44), pt(s * 0.20, s * 0.36), st)
+        c.arc(pt(s * 0.30, s * 0.36), s * 0.10, 3.1416, 4.7124, st)
+        c.line(pt(s * 0.30, s * 0.26), pt(s * 0.78, s * 0.26), st)
+        c.line(pt(s * 0.67, s * 0.16), pt(s * 0.79, s * 0.26), st)
+        c.line(pt(s * 0.67, s * 0.36), pt(s * 0.79, s * 0.26), st)
+        // Bottom path <- left arrowhead
+        c.line(pt(s * 0.80, s * 0.56), pt(s * 0.80, s * 0.64), st)
+        c.arc(pt(s * 0.70, s * 0.64), s * 0.10, 0.0, 1.5708, st)
+        c.line(pt(s * 0.70, s * 0.74), pt(s * 0.22, s * 0.74), st)
+        c.line(pt(s * 0.33, s * 0.64), pt(s * 0.21, s * 0.74), st)
+        c.line(pt(s * 0.33, s * 0.84), pt(s * 0.21, s * 0.74), st)
         if one {
-            c.line(pt(s * 0.50, s * 0.40), pt(s * 0.50, s * 0.60), st_round(ink, s * 0.10))
+            dot(mut c, s * 0.50, s * 0.50, s * 0.20, ink)
         }
     }
 }
 
+/// Bubbly Radio Signal waves with plump center beacon dot.
 pub fn icon_radio<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.085)
-        c.arc(pt(s * 0.50, s * 0.50), s * 0.07, 0.0, 6.283, st_round(ink, s * 0.12))
-        c.arc(pt(s * 0.50, s * 0.50), s * 0.21, -0.9, 0.9, st)
-        c.arc(pt(s * 0.50, s * 0.50), s * 0.21, 2.24, 4.04, st)
-        c.arc(pt(s * 0.50, s * 0.50), s * 0.35, -0.9, 0.9, st)
-        c.arc(pt(s * 0.50, s * 0.50), s * 0.35, 2.24, 4.04, st)
+        let st = st_round(ink, s * 0.090)
+        dot(mut c, s * 0.50, s * 0.50, s * 0.22, ink)
+        c.arc(pt(s * 0.50, s * 0.50), s * 0.22, -0.85, 0.85, st)
+        c.arc(pt(s * 0.50, s * 0.50), s * 0.22, 2.29, 3.99, st)
+        c.arc(pt(s * 0.50, s * 0.50), s * 0.36, -0.85, 0.85, st)
+        c.arc(pt(s * 0.50, s * 0.50), s * 0.36, 2.29, 3.99, st)
     }
 }
 
+/// Bubbly rounded Sidebar Toggle panel.
 pub fn icon_sidebar_toggle<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.085)
-        c.line(pt(s * 0.18, s * 0.22), pt(s * 0.82, s * 0.22), st)
-        c.line(pt(s * 0.82, s * 0.22), pt(s * 0.82, s * 0.78), st)
-        c.line(pt(s * 0.82, s * 0.78), pt(s * 0.18, s * 0.78), st)
-        c.line(pt(s * 0.18, s * 0.78), pt(s * 0.18, s * 0.22), st)
-        c.line(pt(s * 0.62, s * 0.22), pt(s * 0.62, s * 0.78), st)
+        let st = st_round(ink, s * 0.088)
+        c.tri_solid(pt(s * 0.62, s * 0.22), pt(s * 0.82, s * 0.22), pt(s * 0.82, s * 0.78), ink.with_alpha(0.24), 0u32)
+        c.tri_solid(pt(s * 0.62, s * 0.22), pt(s * 0.82, s * 0.78), pt(s * 0.62, s * 0.78), ink.with_alpha(0.24), 0u32)
+        rrect_stroke(mut c, s * 0.17, s * 0.21, s * 0.83, s * 0.79, s * 0.11, st)
+        c.line(pt(s * 0.62, s * 0.23), pt(s * 0.62, s * 0.77), st)
     }
 }
 
+/// Bubbly Expand / Fullscreen corners.
 pub fn icon_expand<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.088)
-        c.line(pt(s * 0.20, s * 0.38), pt(s * 0.20, s * 0.20), st)
-        c.line(pt(s * 0.20, s * 0.20), pt(s * 0.38, s * 0.20), st)
-        c.line(pt(s * 0.62, s * 0.20), pt(s * 0.80, s * 0.20), st)
-        c.line(pt(s * 0.80, s * 0.20), pt(s * 0.80, s * 0.38), st)
-        c.line(pt(s * 0.20, s * 0.62), pt(s * 0.20, s * 0.80), st)
-        c.line(pt(s * 0.20, s * 0.80), pt(s * 0.38, s * 0.80), st)
-        c.line(pt(s * 0.62, s * 0.80), pt(s * 0.80, s * 0.80), st)
-        c.line(pt(s * 0.80, s * 0.80), pt(s * 0.80, s * 0.62), st)
+        let st = st_round(ink, s * 0.092)
+        c.arc(pt(s * 0.28, s * 0.28), s * 0.08, 3.1416, 4.7124, st)
+        c.line(pt(s * 0.20, s * 0.39), pt(s * 0.20, s * 0.28), st)
+        c.line(pt(s * 0.28, s * 0.20), pt(s * 0.39, s * 0.20), st)
+        c.arc(pt(s * 0.72, s * 0.28), s * 0.08, -1.5708, 0.0, st)
+        c.line(pt(s * 0.61, s * 0.20), pt(s * 0.72, s * 0.20), st)
+        c.line(pt(s * 0.80, s * 0.28), pt(s * 0.80, s * 0.39), st)
+        c.arc(pt(s * 0.28, s * 0.72), s * 0.08, 1.5708, 3.1416, st)
+        c.line(pt(s * 0.20, s * 0.61), pt(s * 0.20, s * 0.72), st)
+        c.line(pt(s * 0.28, s * 0.80), pt(s * 0.39, s * 0.80), st)
+        c.arc(pt(s * 0.72, s * 0.72), s * 0.08, 0.0, 1.5708, st)
+        c.line(pt(s * 0.61, s * 0.80), pt(s * 0.72, s * 0.80), st)
+        c.line(pt(s * 0.80, s * 0.72), pt(s * 0.80, s * 0.61), st)
     }
 }
 
+/// Bubbly Person / Artist avatar silhouette.
 pub fn icon_user<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.09)
-        c.arc(pt(s * 0.50, s * 0.36), s * 0.15, 0.0, 6.283, st)
-        c.arc(pt(s * 0.50, s * 0.86), s * 0.28, 3.6, 5.82, st)
+        dot(mut c, s * 0.50, s * 0.35, s * 0.30, ink.with_alpha(0.20))
+        let st = st_round(ink, s * 0.095)
+        c.arc(pt(s * 0.50, s * 0.35), s * 0.16, 0.0, 6.283, st)
+        c.arc(pt(s * 0.50, s * 0.86), s * 0.29, 3.65, 5.77, st)
     }
 }
 
+/// Bubbly Download / Downloaded check badge.
 pub fn icon_download<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color, done: bool) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.09)
+        let st = st_round(ink, s * 0.095)
         if done {
+            dot(mut c, s * 0.50, s * 0.50, s * 0.68, ink.with_alpha(0.18))
             c.arc(pt(s * 0.50, s * 0.50), s * 0.34, 0.0, 6.283, st)
             c.line(pt(s * 0.34, s * 0.52), pt(s * 0.46, s * 0.64), st)
             c.line(pt(s * 0.46, s * 0.64), pt(s * 0.68, s * 0.38), st)
         } else {
-            c.line(pt(s * 0.50, s * 0.20), pt(s * 0.50, s * 0.66), st)
-            c.line(pt(s * 0.32, s * 0.50), pt(s * 0.50, s * 0.68), st)
-            c.line(pt(s * 0.68, s * 0.50), pt(s * 0.50, s * 0.68), st)
-            c.line(pt(s * 0.22, s * 0.80), pt(s * 0.78, s * 0.80), st)
+            c.line(pt(s * 0.50, s * 0.20), pt(s * 0.50, s * 0.63), st)
+            c.line(pt(s * 0.32, s * 0.48), pt(s * 0.50, s * 0.65), st)
+            c.line(pt(s * 0.68, s * 0.48), pt(s * 0.50, s * 0.65), st)
+            c.line(pt(s * 0.22, s * 0.80), pt(s * 0.78, s * 0.80), st_round(ink, s * 0.105))
         }
     }
 }
 
+/// Bubbly Speaker Volume icon with smooth acoustic arcs.
 pub fn icon_volume<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color, muted: bool) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.09)
-        c.tri_solid(pt(s * 0.20, s * 0.50), pt(s * 0.48, s * 0.26), pt(s * 0.48, s * 0.74), ink, 0u32)
+        let st = st_round(ink, s * 0.095)
+        let p0 = pt(s * 0.20, s * 0.50)
+        let p1 = pt(s * 0.48, s * 0.27)
+        let p2 = pt(s * 0.48, s * 0.73)
+        c.tri_solid(p0, p1, p2, ink, 0u32)
+        let rim = ui.canvas.StrokeStyle { width: std.num.max<f32>(s * 0.10, 1.8), ink, caps: ui.CAP_ROUND }
+        c.line(p0, p1, rim); c.line(p1, p2, rim); c.line(p2, p0, rim)
         if muted {
-            c.line(pt(s * 0.62, s * 0.36), pt(s * 0.84, s * 0.64), st)
-            c.line(pt(s * 0.84, s * 0.36), pt(s * 0.62, s * 0.64), st)
+            c.line(pt(s * 0.63, s * 0.36), pt(s * 0.84, s * 0.64), st)
+            c.line(pt(s * 0.84, s * 0.36), pt(s * 0.63, s * 0.64), st)
         } else {
-            c.arc(pt(s * 0.52, s * 0.50), s * 0.17, -0.85, 0.85, st)
-            c.arc(pt(s * 0.52, s * 0.50), s * 0.29, -0.85, 0.85, st)
+            c.arc(pt(s * 0.52, s * 0.50), s * 0.17, -0.82, 0.82, st)
+            c.arc(pt(s * 0.52, s * 0.50), s * 0.30, -0.82, 0.82, st)
         }
     }
 }
 
+/// Plump capsule Equalizer bars.
 pub fn icon_eq_bars<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -304,20 +419,20 @@ pub fn icon_eq_bars<Msg>(
 ) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.15)
-        let b0 = if playing { std.num.clamp<f32>(0.22 + bands[0] * 0.68, 0.22, 0.88) } else { 0.32 }
-        let b1 = if playing { std.num.clamp<f32>(0.26 + bands[2] * 0.66, 0.26, 0.90) } else { 0.62 }
-        let b2 = if playing { std.num.clamp<f32>(0.20 + bands[4] * 0.68, 0.20, 0.85) } else { 0.42 }
-        c.line(pt(s * 0.22, s * 0.84), pt(s * 0.22, s * (0.84 - b0 * 0.66)), st)
-        c.line(pt(s * 0.50, s * 0.84), pt(s * 0.50, s * (0.84 - b1 * 0.66)), st)
-        c.line(pt(s * 0.78, s * 0.84), pt(s * 0.78, s * (0.84 - b2 * 0.66)), st)
+        let st = ui.canvas.StrokeStyle { width: std.num.max<f32>(s * 0.18, 2.8), ink, caps: ui.CAP_ROUND }
+        let b0 = if playing { std.num.clamp<f32>(0.24 + bands[0] * 0.64, 0.24, 0.86) } else { 0.34 }
+        let b1 = if playing { std.num.clamp<f32>(0.28 + bands[2] * 0.62, 0.28, 0.88) } else { 0.64 }
+        let b2 = if playing { std.num.clamp<f32>(0.22 + bands[4] * 0.64, 0.22, 0.84) } else { 0.44 }
+        c.line(pt(s * 0.22, s * 0.82), pt(s * 0.22, s * (0.82 - b0 * 0.64)), st)
+        c.line(pt(s * 0.50, s * 0.82), pt(s * 0.50, s * (0.82 - b1 * 0.64)), st)
+        c.line(pt(s * 0.78, s * 0.82), pt(s * 0.78, s * (0.82 - b2 * 0.64)), st)
     }
 }
 
 pub fn icon_win_min<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.085)
+        let st = st_round(ink, s * 0.095)
         c.line(pt(s * 0.22, s * 0.52), pt(s * 0.78, s * 0.52), st)
     }
 }
@@ -325,20 +440,14 @@ pub fn icon_win_min<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color
 pub fn icon_win_max<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color, maximized: bool) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.085)
+        let st = st_round(ink, s * 0.090)
         if maximized {
-            // Overlapping restore squares
-            c.line(pt(s * 0.22, s * 0.36), pt(s * 0.66, s * 0.36), st)
-            c.line(pt(s * 0.66, s * 0.36), pt(s * 0.66, s * 0.78), st)
-            c.line(pt(s * 0.66, s * 0.78), pt(s * 0.22, s * 0.78), st)
-            c.line(pt(s * 0.22, s * 0.78), pt(s * 0.22, s * 0.36), st)
-            c.line(pt(s * 0.34, s * 0.24), pt(s * 0.78, s * 0.24), st)
-            c.line(pt(s * 0.78, s * 0.24), pt(s * 0.78, s * 0.66), st)
+            rrect_stroke(mut c, s * 0.22, s * 0.36, s * 0.66, s * 0.78, s * 0.08, st)
+            c.line(pt(s * 0.36, s * 0.24), pt(s * 0.72, s * 0.24), st)
+            c.arc(pt(s * 0.72, s * 0.30), s * 0.06, -1.5708, 0.0, st)
+            c.line(pt(s * 0.78, s * 0.30), pt(s * 0.78, s * 0.64), st)
         } else {
-            c.line(pt(s * 0.24, s * 0.24), pt(s * 0.76, s * 0.24), st)
-            c.line(pt(s * 0.76, s * 0.24), pt(s * 0.76, s * 0.76), st)
-            c.line(pt(s * 0.76, s * 0.76), pt(s * 0.24, s * 0.76), st)
-            c.line(pt(s * 0.24, s * 0.76), pt(s * 0.24, s * 0.24), st)
+            rrect_stroke(mut c, s * 0.23, s * 0.23, s * 0.77, s * 0.77, s * 0.10, st)
         }
     }
 }
@@ -346,8 +455,206 @@ pub fn icon_win_max<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color
 pub fn icon_win_close<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
     v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
         let s = size
-        let st = st_round(ink, s * 0.09)
+        let st = st_round(ink, s * 0.095)
         c.line(pt(s * 0.25, s * 0.25), pt(s * 0.75, s * 0.75), st)
         c.line(pt(s * 0.75, s * 0.25), pt(s * 0.25, s * 0.75), st)
+    }
+}
+
+/// Bubbly Artist Palette with solid paint dots!
+pub fn icon_palette<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        dot(mut c, s * 0.50, s * 0.50, s * 0.64, ink.with_alpha(0.14))
+        let st = st_round(ink, s * 0.090)
+        c.arc(pt(s * 0.50, s * 0.50), s * 0.34, 0.4, 5.7, st)
+        dot(mut c, s * 0.35, s * 0.42, s * 0.13, ink)
+        dot(mut c, s * 0.51, s * 0.31, s * 0.13, ink)
+        dot(mut c, s * 0.66, s * 0.44, s * 0.13, ink)
+    }
+}
+
+/// Bubbly Equalizer Sliders with plump knob dots!
+pub fn icon_sliders<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.088)
+        c.line(pt(s * 0.18, s * 0.28), pt(s * 0.82, s * 0.28), st)
+        c.line(pt(s * 0.18, s * 0.50), pt(s * 0.82, s * 0.50), st)
+        c.line(pt(s * 0.18, s * 0.72), pt(s * 0.82, s * 0.72), st)
+        dot(mut c, s * 0.37, s * 0.28, s * 0.19, ink)
+        dot(mut c, s * 0.64, s * 0.50, s * 0.19, ink)
+        dot(mut c, s * 0.44, s * 0.72, s * 0.19, ink)
+    }
+}
+
+/// Bubbly Microphone for Lyrics.
+pub fn icon_mic<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.090)
+        // Plump mic capsule
+        let cap = ui.canvas.StrokeStyle { width: std.num.max<f32>(s * 0.26, 4.0), ink: ink.with_alpha(0.28), caps: ui.CAP_ROUND }
+        c.line(pt(s * 0.50, s * 0.28), pt(s * 0.50, s * 0.44), cap)
+        c.arc(pt(s * 0.50, s * 0.34), s * 0.14, 0.0, 6.283, st)
+        c.arc(pt(s * 0.50, s * 0.46), s * 0.26, 0.2, 2.94, st)
+        c.line(pt(s * 0.50, s * 0.72), pt(s * 0.50, s * 0.84), st)
+        c.line(pt(s * 0.34, s * 0.84), pt(s * 0.66, s * 0.84), st)
+    }
+}
+
+/// Bubbly Info circle.
+pub fn icon_info<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        dot(mut c, s * 0.50, s * 0.50, s * 0.64, ink.with_alpha(0.14))
+        let st = st_round(ink, s * 0.090)
+        c.arc(pt(s * 0.50, s * 0.50), s * 0.34, 0.0, 6.283, st)
+        c.line(pt(s * 0.50, s * 0.47), pt(s * 0.50, s * 0.68), st_round(ink, s * 0.10))
+        dot(mut c, s * 0.50, s * 0.32, s * 0.12, ink)
+    }
+}
+
+/// Bubbly Link chain.
+pub fn icon_link<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.092)
+        c.arc(pt(s * 0.35, s * 0.65), s * 0.17, 1.1, 4.9, st)
+        c.arc(pt(s * 0.65, s * 0.35), s * 0.17, -2.0, 1.8, st)
+        c.line(pt(s * 0.39, s * 0.61), pt(s * 0.61, s * 0.39), st)
+    }
+}
+
+/// Bubbly Logout arrow.
+pub fn icon_logout<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.092)
+        c.line(pt(s * 0.46, s * 0.22), pt(s * 0.28, s * 0.22), st)
+        c.arc(pt(s * 0.28, s * 0.28), s * 0.06, 3.1416, 4.7124, st)
+        c.line(pt(s * 0.22, s * 0.28), pt(s * 0.22, s * 0.72), st)
+        c.arc(pt(s * 0.28, s * 0.72), s * 0.06, 1.5708, 3.1416, st)
+        c.line(pt(s * 0.28, s * 0.78), pt(s * 0.46, s * 0.78), st)
+        c.line(pt(s * 0.46, s * 0.50), pt(s * 0.80, s * 0.50), st)
+        c.line(pt(s * 0.66, s * 0.36), pt(s * 0.80, s * 0.50), st)
+        c.line(pt(s * 0.66, s * 0.64), pt(s * 0.80, s * 0.50), st)
+    }
+}
+
+/// Bubbly Play Next icon.
+pub fn icon_play_next<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.092)
+        let p0 = pt(s * 0.19, s * 0.24)
+        let p1 = pt(s * 0.41, s * 0.37)
+        let p2 = pt(s * 0.19, s * 0.50)
+        c.tri_solid(p0, p1, p2, ink, 0u32)
+        let rim = ui.canvas.StrokeStyle { width: std.num.max<f32>(s * 0.08, 1.5), ink, caps: ui.CAP_ROUND }
+        c.line(p0, p1, rim); c.line(p1, p2, rim); c.line(p2, p0, rim)
+        c.line(pt(s * 0.50, s * 0.34), pt(s * 0.82, s * 0.34), st)
+        c.line(pt(s * 0.19, s * 0.68), pt(s * 0.82, s * 0.68), st)
+    }
+}
+
+/// Bubbly rounded Add-to-Playlist Plus Box!
+pub fn icon_plus_box<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.090)
+        c.tri_solid(pt(s * 0.22, s * 0.22), pt(s * 0.78, s * 0.22), pt(s * 0.78, s * 0.78), ink.with_alpha(0.14), 0u32)
+        c.tri_solid(pt(s * 0.22, s * 0.22), pt(s * 0.78, s * 0.78), pt(s * 0.22, s * 0.78), ink.with_alpha(0.14), 0u32)
+        rrect_stroke(mut c, s * 0.19, s * 0.19, s * 0.81, s * 0.81, s * 0.14, st)
+        c.line(pt(s * 0.50, s * 0.34), pt(s * 0.50, s * 0.66), st)
+        c.line(pt(s * 0.34, s * 0.50), pt(s * 0.66, s * 0.50), st)
+    }
+}
+
+/// Plump 3-dot More menu indicator.
+pub fn icon_more_dots<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let d = std.num.max<f32>(s * 0.18, 2.8)
+        dot(mut c, s * 0.23, s * 0.50, d, ink)
+        dot(mut c, s * 0.50, s * 0.50, d, ink)
+        dot(mut c, s * 0.77, s * 0.50, d, ink)
+    }
+}
+
+/// Crisp bubbly YouTube Music / Maple Thumbs Up (Like) icon!
+pub fn icon_thumb_up<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color, filled: bool) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.088)
+        if filled {
+            // Solid wrist cuff
+            let cuff = ui.canvas.StrokeStyle { width: std.num.max<f32>(s * 0.16, 2.6), ink, caps: ui.CAP_ROUND }
+            c.line(pt(s * 0.22, s * 0.52), pt(s * 0.22, s * 0.79), cuff)
+            // Solid palm body + raised thumb
+            c.tri_solid(pt(s * 0.36, s * 0.45), pt(s * 0.80, s * 0.45), pt(s * 0.75, s * 0.80), ink, 0u32)
+            c.tri_solid(pt(s * 0.36, s * 0.45), pt(s * 0.75, s * 0.80), pt(s * 0.36, s * 0.80), ink, 0u32)
+            c.tri_solid(pt(s * 0.36, s * 0.46), pt(s * 0.52, s * 0.19), pt(s * 0.59, s * 0.46), ink, 0u32)
+            let rim = ui.canvas.StrokeStyle { width: std.num.max<f32>(s * 0.11, 1.8), ink, caps: ui.CAP_ROUND }
+            c.line(pt(s * 0.38, s * 0.46), pt(s * 0.52, s * 0.22), rim)
+            c.line(pt(s * 0.52, s * 0.22), pt(s * 0.58, s * 0.44), rim)
+            c.line(pt(s * 0.58, s * 0.44), pt(s * 0.78, s * 0.45), rim)
+            c.line(pt(s * 0.78, s * 0.45), pt(s * 0.73, s * 0.78), rim)
+            c.line(pt(s * 0.73, s * 0.78), pt(s * 0.38, s * 0.78), rim)
+        } else {
+            // Wrist cuff outline
+            rrect_stroke(mut c, s * 0.15, s * 0.46, s * 0.29, s * 0.82, s * 0.05, st)
+            // Thumb rising + rounded palm outline
+            c.line(pt(s * 0.35, s * 0.46), pt(s * 0.51, s * 0.20), st)
+            c.arc(pt(s * 0.55, s * 0.24), s * 0.06, -2.1, 0.2, st)
+            c.line(pt(s * 0.60, s * 0.27), pt(s * 0.57, s * 0.43), st)
+            c.line(pt(s * 0.57, s * 0.43), pt(s * 0.77, s * 0.43), st)
+            c.arc(pt(s * 0.77, s * 0.50), s * 0.07, -1.57, 0.25, st)
+            c.line(pt(s * 0.83, s * 0.52), pt(s * 0.78, s * 0.74), st)
+            c.arc(pt(s * 0.71, s * 0.74), s * 0.07, 0.0, 1.57, st)
+            c.line(pt(s * 0.71, s * 0.81), pt(s * 0.36, s * 0.81), st)
+        }
+    }
+}
+
+/// Crisp bubbly YouTube Music / Maple Thumbs Down (Dislike) icon!
+pub fn icon_thumb_down<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color, filled: bool) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        let st = st_round(ink, s * 0.088)
+        if filled {
+            let cuff = ui.canvas.StrokeStyle { width: std.num.max<f32>(s * 0.16, 2.6), ink, caps: ui.CAP_ROUND }
+            c.line(pt(s * 0.78, s * 0.21), pt(s * 0.78, s * 0.48), cuff)
+            c.tri_solid(pt(s * 0.20, s * 0.55), pt(s * 0.64, s * 0.55), pt(s * 0.64, s * 0.20), ink, 0u32)
+            c.tri_solid(pt(s * 0.20, s * 0.55), pt(s * 0.64, s * 0.20), pt(s * 0.25, s * 0.20), ink, 0u32)
+            c.tri_solid(pt(s * 0.41, s * 0.54), pt(s * 0.48, s * 0.81), pt(s * 0.64, s * 0.54), ink, 0u32)
+            let rim = ui.canvas.StrokeStyle { width: std.num.max<f32>(s * 0.11, 1.8), ink, caps: ui.CAP_ROUND }
+            c.line(pt(s * 0.62, s * 0.54), pt(s * 0.48, s * 0.78), rim)
+            c.line(pt(s * 0.48, s * 0.78), pt(s * 0.42, s * 0.56), rim)
+            c.line(pt(s * 0.42, s * 0.56), pt(s * 0.22, s * 0.55), rim)
+            c.line(pt(s * 0.22, s * 0.55), pt(s * 0.27, s * 0.22), rim)
+            c.line(pt(s * 0.27, s * 0.22), pt(s * 0.62, s * 0.22), rim)
+        } else {
+            rrect_stroke(mut c, s * 0.71, s * 0.18, s * 0.85, s * 0.54, s * 0.05, st)
+            c.line(pt(s * 0.65, s * 0.54), pt(s * 0.49, s * 0.80), st)
+            c.arc(pt(s * 0.45, s * 0.76), s * 0.06, 1.04, 3.34, st)
+            c.line(pt(s * 0.40, s * 0.73), pt(s * 0.43, s * 0.57), st)
+            c.line(pt(s * 0.43, s * 0.57), pt(s * 0.23, s * 0.57), st)
+            c.arc(pt(s * 0.23, s * 0.50), s * 0.07, 1.57, 3.39, st)
+            c.line(pt(s * 0.17, s * 0.48), pt(s * 0.22, s * 0.26), st)
+            c.arc(pt(s * 0.29, s * 0.26), s * 0.07, 3.14, 4.71, st)
+            c.line(pt(s * 0.29, s * 0.19), pt(s * 0.64, s * 0.19), st)
+        }
+    }
+}
+
+/// Bubbly Album / Vinyl Disc icon (used for "Go to album").
+pub fn icon_disc<Msg>(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let s = size
+        dot(mut c, s * 0.50, s * 0.50, s * 0.64, ink.with_alpha(0.13))
+        let st = st_round(ink, s * 0.090)
+        c.arc(pt(s * 0.50, s * 0.50), s * 0.34, 0.0, 6.283, st)
+        c.arc(pt(s * 0.50, s * 0.50), s * 0.11, 0.0, 6.283, st)
     }
 }

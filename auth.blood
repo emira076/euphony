@@ -129,6 +129,46 @@ pub fn build_sapisidhash_auth(cookie_header: str, unix_sec: i64) -> str {
     "SAPISIDHASH ${unix_sec}_${hash}"
 }
 
+/// Merges HTTP `Set-Cookie` headers into an existing `Cookie` header string (preserving all non-updated cookies
+/// and replacing rotated values like `__Secure-1PSIDTS`, `__Secure-3PSIDTS`, `SIDCC`, `__Secure-1PSIDCC`, `__Secure-3PSIDCC`).
+pub fn merge_set_cookies(cookie_header: str, set_cookies: [str]) -> str {
+    if set_cookies.is_empty() { return cookie_header.clone() }
+    let order: Vec<str> = []
+    let vals: Map<str, str> = Map.new()
+
+    for part in cookie_header.split(";") {
+        let trimmed = part.trim()
+        let eq = trimmed.find("=") catch { NotFound => continue }
+        let k = trimmed[0..eq].trim()
+        if k.is_empty() { continue }
+        let v = if eq + 1 < trimmed.len() { trimmed[(eq + 1)..trimmed.len()].trim() } else { "" }
+        if !vals.contains(k) { order.push(k.clone()) }
+        vals.insert(k, v)
+    }
+
+    for sc in set_cookies {
+        let first = sc.split(";")[0].trim()
+        let eq = first.find("=") catch { NotFound => continue }
+        let k = first[0..eq].trim()
+        if k.is_empty() { continue }
+        let v = if eq + 1 < first.len() { first[(eq + 1)..first.len()].trim() } else { "" }
+        // Ignore cookie deletions (`EXPIRED` or empty value) so a transient error never wipes session tokens
+        if v.is_empty() || v == "EXPIRED" || v == "\"\"" { continue }
+        if !vals.contains(k) { order.push(k.clone()) }
+        vals.insert(k, v)
+    }
+
+    let out = ""
+    for i in 0..order.len() {
+        let k = order[i]
+        if vals.lookup(k) is .Some(v) {
+            if !out.is_empty() { out.push("; ") }
+            out.push("${k}=${v}")
+        }
+    }
+    out
+}
+
 /// Launches the Maple-style Google Sign-In browser popup and returns the captured Cookie header.
 pub fn launch_google_signin(profile_dir: str, script_path: str) -> str needs { std.sys.Process } {
     let cmd = std.sys.command("python")
@@ -149,4 +189,14 @@ test "sha1 matches NIST RFC 3174 vector and sapisidhash builds cleanly" {
     let hdr = build_sapisidhash_auth(cookie, 1700000000i64)
     assert hdr.starts_with("SAPISIDHASH 1700000000_")
     assert hdr.len() == 63
+
+    let sc: Vec<str> = [
+        "SIDCC=fresh_cc_123; Path=/; Secure",
+        "__Secure-1PSIDTS=fresh_ts_456; Domain=.youtube.com; HttpOnly",
+        "SAPISID=EXPIRED; Max-Age=0",
+    ]
+    let merged = merge_set_cookies(cookie, sc.view_of())
+    assert extract_cookie_value(merged, "SAPISID") == "my_secret_token"
+    assert extract_cookie_value(merged, "SIDCC") == "fresh_cc_123"
+    assert extract_cookie_value(merged, "__Secure-1PSIDTS") == "fresh_ts_456"
 }

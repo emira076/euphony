@@ -14,7 +14,7 @@
 #define IT_SAMPLE_RATE 48000
 #define IT_CHANNELS    2
 #define IT_BITS        16
-#define IT_NUM_BUFS    8
+#define IT_NUM_BUFS    6
 #define IT_BUF_BYTES   16384
 
 // Playback state enum matching Blood AudioState
@@ -528,7 +528,8 @@ int32_t it_audio_play(
     }
 
     if (normalize) {
-        wcscat_s(af, 1024, has_af ? L",dynaudnorm=f=150:g=15" : L"dynaudnorm=f=150:g=15");
+        // Low-latency dynamic normalization (f=50ms, g=3 -> ~150ms lookahead instead of 2250ms!)
+        wcscat_s(af, 1024, has_af ? L",dynaudnorm=f=50:g=3" : L"dynaudnorm=f=50:g=3");
         has_af = true;
     }
 
@@ -536,25 +537,31 @@ int32_t it_audio_play(
 
     wchar_t cmd[8192];
     double seek_s = (double)seek_ms / 1000.0;
+    wchar_t seek_arg[64];
+    if (seek_ms > 50) {
+        swprintf(seek_arg, 64, L"-ss %.3f ", seek_s);
+    } else {
+        seek_arg[0] = 0;
+    }
     if (has_af) {
         if (is_http) {
             swprintf(cmd, 8192,
-                L"ffmpeg.exe -hide_banner -loglevel error -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -ss %.3f -i \"%ls\" -vn -af \"%ls\" -f s16le -ac 2 -ar 48000 pipe:1",
-                seek_s, wurl, af);
+                L"ffmpeg.exe -hide_banner -loglevel error -probesize 65536 -analyzeduration 500000 -fflags +nobuffer -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 3 -user_agent \"Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15\" %ls-i \"%ls\" -vn -af \"%ls\" -f s16le -ac 2 -ar 48000 pipe:1",
+                seek_arg, wurl, af);
         } else {
             swprintf(cmd, 8192,
-                L"ffmpeg.exe -hide_banner -loglevel error -ss %.3f -i \"%ls\" -vn -af \"%ls\" -f s16le -ac 2 -ar 48000 pipe:1",
-                seek_s, wurl, af);
+                L"ffmpeg.exe -hide_banner -loglevel error -probesize 65536 -analyzeduration 500000 %ls-i \"%ls\" -vn -af \"%ls\" -f s16le -ac 2 -ar 48000 pipe:1",
+                seek_arg, wurl, af);
         }
     } else {
         if (is_http) {
             swprintf(cmd, 8192,
-                L"ffmpeg.exe -hide_banner -loglevel error -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -ss %.3f -i \"%ls\" -vn -f s16le -ac 2 -ar 48000 pipe:1",
-                seek_s, wurl);
+                L"ffmpeg.exe -hide_banner -loglevel error -probesize 65536 -analyzeduration 500000 -fflags +nobuffer -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 3 -user_agent \"Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15\" %ls-i \"%ls\" -vn -f s16le -ac 2 -ar 48000 pipe:1",
+                seek_arg, wurl);
         } else {
             swprintf(cmd, 8192,
-                L"ffmpeg.exe -hide_banner -loglevel error -ss %.3f -i \"%ls\" -vn -f s16le -ac 2 -ar 48000 pipe:1",
-                seek_s, wurl);
+                L"ffmpeg.exe -hide_banner -loglevel error -probesize 65536 -analyzeduration 500000 %ls-i \"%ls\" -vn -f s16le -ac 2 -ar 48000 pipe:1",
+                seek_arg, wurl);
         }
     }
 
