@@ -4,7 +4,7 @@
 
 **A fast, native YouTube Music & local audio desktop client written in [Blood](https://github.com/anomalyco/blood).**
 
-[![Release](https://img.shields.io/badge/Release-v1.0.0%20Stable-2ea043?style=flat-square)](https://github.com/emira076/euphony/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.1.0%20Stable-2ea043?style=flat-square)](https://github.com/emira076/euphony/releases/latest)
 [![Language](https://img.shields.io/badge/Language-Blood%20v0.0.25-c83e3b?style=flat-square)](https://github.com/anomalyco/blood)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20(D3D12)-0078d4?style=flat-square)](#build--run)
 [![Audio](https://img.shields.io/badge/Audio-Win32%20waveOut%20%2B%20FFmpeg%20DSP-2ea043?style=flat-square)](#audio--dsp-engine)

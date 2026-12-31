@@ -2283,7 +2283,7 @@ priv fn handle_msg(
         }
         .ShowAbout => {
             s.overlay = .None
-            show_toast(mut s, "Euphony v1.0.0 · Native Blood D3D12 + Win32 Audio + Discord IPC")
+            show_toast(mut s, "Euphony v1.1.0 · Native Blood D3D12 + Win32 Audio + Discord IPC")
         }
         .SetMapleTheme { theme } => {
             s.settings.theme = theme
