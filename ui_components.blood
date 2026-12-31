@@ -698,6 +698,23 @@ pub fn maple_bottom_player_bar(mut v: ui.View<Msg>, mut s: AppState, p: Material
                         |val| { Msg.SetVolume { vol: val } },
                     )
                 }
+                if s.current_media.has_video {
+                    let mv_pill_st = v.style(ui.Style {
+                        bg: .Some(if s.video_mode_active { p.pill_active_bg } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.12) })
+                        hover_bg: .Some(if s.video_mode_active { p.pill_active_bg.with_alpha(0.90) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.22) })
+                        border_w: 1.0
+                        border: .Some(if s.video_mode_active { p.pill_active_bg } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.24) })
+                        color: .Some(if s.video_mode_active { p.pill_active_fg } else { p.text })
+                        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+                        radius: 12.0
+                        corners: .Capsule
+                        pad: ui.Insets.xy(11.0, 4.5)
+                    })
+                    v.row("mv_bar_w", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                        mark_pointer(mut v, mut s)
+                        v.button_styled("mv_bar_b", "Video", mv_pill_st, Msg.ToggleVideoMode)
+                    }
+                }
                 v.col("fx_btn", ui.Box { w: .Hug, h: .Hug, style: icon_btn }) { mut v =>
                     mark_pointer(mut v, mut s)
                     v.on_click(Msg.OpenOverlay { overlay: .AudioEffectsSheet })
@@ -819,21 +836,88 @@ pub fn ambient_now_playing_view(mut v: ui.View<Msg>, mut s: AppState, p: Materia
                     }
 
                     v.row("amb_stage", ui.Box { w: .Fixed { pt: stage_w }, h: .Fill, gap: 64.0, align: .Center }) { mut v =>
-                        // Left Column: Commanding HD Album Cover (CLICK TO PAUSE / UNPAUSE!) + Title & Artist
+                        let show_vid = s.video_mode_active && s.current_media.has_video
+                        let vid_w = std.num.clamp<f32>(stage_w * 0.46, 440.0, 620.0)
+                        let vid_h = vid_w * 9.0 / 16.0
+                        let left_col_w = if show_vid { vid_w + 16.0 } else { cover_sz + 16.0 }
+
+                        // Left Column: Optional [ Song | Video ] Toggle (when applicable!) + HD Cover OR 16:9 Music Video Stage
                         let cover_wrap = v.style(ui.Style {
                             shadow_blur: 36.0
                             shadow_dy: 14.0
                             shadow_alpha: 0.56
                             radius: 14.0
+                            clip_children: true
                         })
-                        v.col("amb_left", ui.Box { w: .Fixed { pt: cover_sz + 16.0 }, h: .Fill, gap: 18.0, align: .Center, justify: .Center }) { mut v =>
-                            v.stack("cov_sh", ui.Box { w: .Fixed { pt: cover_sz }, h: .Fixed { pt: cover_sz }, style: cover_wrap }) { mut v =>
+                        v.col("amb_left", ui.Box { w: .Fixed { pt: left_col_w }, h: .Fill, gap: 16.0, align: .Center, justify: .Center }) { mut v =>
+                            if s.current_media.has_video {
+                                let seg_wrap = v.style(ui.Style {
+                                    bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.08))
+                                    border_w: 1.0
+                                    border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.14))
+                                    radius: 16.0
+                                    corners: .Capsule
+                                    pad: ui.Insets.all(3.0)
+                                })
+                                let seg_on = v.style(ui.Style {
+                                    bg: .Some(p.pill_active_bg)
+                                    color: .Some(p.pill_active_fg)
+                                    font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+                                    radius: 13.0
+                                    corners: .Capsule
+                                    pad: ui.Insets.xy(16.0, 5.0)
+                                })
+                                let seg_off = v.style(ui.Style {
+                                    bg: .Some(ui.Color.clear())
+                                    hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.10))
+                                    color: .Some(p.text_secondary)
+                                    font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+                                    radius: 13.0
+                                    corners: .Capsule
+                                    pad: ui.Insets.xy(16.0, 5.0)
+                                })
+                                v.row("sv_toggle", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center, style: seg_wrap }) { mut v =>
+                                    v.row("sv_s", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                                        mark_pointer(mut v, mut s)
+                                        v.button_styled("b", "Song", if !show_vid { seg_on } else { seg_off }, Msg.SetVideoMode { enabled: false })
+                                    }
+                                    v.row("sv_v", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                                        mark_pointer(mut v, mut s)
+                                        v.button_styled("b", "Video", if show_vid { seg_on } else { seg_off }, Msg.SetVideoMode { enabled: true })
+                                    }
+                                }
+                            }
+
+                            let media_w = if show_vid { vid_w } else { cover_sz }
+                            let media_h = if show_vid { vid_h } else { cover_sz }
+                            v.stack("cov_sh", ui.Box { w: .Fixed { pt: media_w }, h: .Fixed { pt: media_h }, style: cover_wrap }) { mut v =>
                                 if v.hover_within(v.scope_id()) {
                                     s.hovered_context = .Some(ContextTarget.Track { song: song.clone() })
                                     s.pointer_hovered = true
                                 }
                                 v.on_click(Msg.TogglePlayPause)
-                                art_tile_with_id(mut v, "big_cover", cover_img, song.title, cover_sz, 14.0, false)
+                                if show_vid {
+                                    let vbg_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(8u8, 8u8, 10u8, 1.0)), radius: 14.0 })
+                                    v.col("vid_bg", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: vbg_st }) { mut v =>
+                                        if s.video_has_frame && !ui.ImageId.is_none(s.video_frame_img) {
+                                            v.image("vid_img", ui.Size { w: vid_w, h: vid_h }, s.video_frame_img)
+                                        } else {
+                                            let ld_pill = v.style(ui.Style {
+                                                bg: .Some(ui.Color.srgb(24u8, 24u8, 30u8, 0.85))
+                                                border_w: 1.0
+                                                border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.14))
+                                                color: .Some(p.text_secondary)
+                                                font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+                                                radius: 14.0
+                                                corners: .Capsule
+                                                pad: ui.Insets.xy(16.0, 8.0)
+                                            })
+                                            v.text("vld", if s.video_loading { "Loading music video..." } else { "Starting video..." }, ld_pill)
+                                        }
+                                    }
+                                } else {
+                                    art_tile_with_id(mut v, "big_cover", cover_img, song.title, cover_sz, 14.0, false)
+                                }
                                 if s.audio_state == .Paused {
                                     let pause_veil = v.style(ui.Style {
                                         bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.34))

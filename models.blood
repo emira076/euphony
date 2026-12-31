@@ -143,6 +143,14 @@ pub struct AccountInfo {
 }
 
 @derive(Eq, Show)
+pub struct TrackMediaInfo {
+    pub song_id: str = ""
+    pub mv_id: str = ""
+    pub has_video: bool = false
+    pub is_video_native: bool = false
+}
+
+@derive(Eq, Show)
 pub struct Song {
     pub id: str
     pub title: str

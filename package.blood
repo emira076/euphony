@@ -20,9 +20,9 @@ Package {
         Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] },
     ]
     ffi: .Some { value: Ffi {
-        symbols: ["it_audio_*", "it_discord_*", "it_win_*"]
+        symbols: ["it_audio_*", "it_discord_*", "it_win_*", "it_video_*"]
         windows: Link {
-            c_sources: ["native/audio_win.c", "native/discord_win.c", "native/window_win.c"]
+            c_sources: ["native/audio_win.c", "native/discord_win.c", "native/window_win.c", "native/video_win.c"]
             c_flags: ["-std=c11", "-Os", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE"]
             libs: ["winmm", "kernel32", "user32", "dwmapi"]
         }

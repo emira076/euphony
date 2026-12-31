@@ -1,0 +1,42 @@
+namespace innertune
+
+shareable extern service VideoNative {
+    fn init() -> i32 = "it_video_init"
+    fn shutdown() = "it_video_shutdown"
+    fn stop() = "it_video_stop"
+    fn start(url: [u8], seek_ms: i64, tempo: f32) -> i32 = "it_video_start"
+    fn poll_frame(mut dst: [u8], last_seq: u64) -> u64 = "it_video_poll_frame"
+    fn is_active() -> i32 = "it_video_is_active"
+    fn width() -> i32 = "it_video_width"
+    fn height() -> i32 = "it_video_height"
+}
+
+pub const VIDEO_FRAME_W: u64 = 640u64
+pub const VIDEO_FRAME_H: u64 = 360u64
+pub const VIDEO_FRAME_BYTES: u64 = 640u64 * 360u64 * 4u64
+
+pub fn video_init() needs { VideoNative } {
+    let _ = VideoNative.init()
+}
+
+pub fn video_shutdown() needs { VideoNative } {
+    VideoNative.shutdown()
+}
+
+pub fn video_stop() needs { VideoNative } {
+    VideoNative.stop()
+}
+
+pub fn video_start(url: str, seek_ms: i64, tempo: f32) -> bool needs { VideoNative } {
+    if url.is_empty() { return false }
+    let b = std.bytes.of_str(url)
+    VideoNative.start(b.view_of(), seek_ms, tempo) == 0i32
+}
+
+pub fn video_poll_frame(mut dst: Vec<u8>, last_seq: u64) -> u64 needs { VideoNative } {
+    VideoNative.poll_frame(mut dst.view_of_mut(), last_seq)
+}
+
+pub fn video_is_active() -> bool needs { VideoNative } {
+    VideoNative.is_active() != 0i32
+}

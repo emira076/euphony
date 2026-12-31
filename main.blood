@@ -137,6 +137,132 @@ priv fn request_hd_art_if_fullscreen(s: AppState, art_tx: std.sync.Sink<ArtJob>)
     }
 }
 
+/// Stops the video FFmpeg decoder & immediately frees all RGBA frame buffers (0 bytes RAM in Song mode!).
+priv fn stop_video_playback(mut s: AppState, clear_mode: bool) needs { VideoNative } {
+    video_stop()
+    s.video_frame_buf = []
+    s.video_has_frame = false
+    s.video_loading = false
+    s.video_frame_seq = 0
+    if clear_mode {
+        s.video_mode_active = false
+        s.current_video_url = ""
+        s.current_video_id = ""
+    }
+}
+
+/// Starts or resumes synchronized music video playback for the active track (ONLY when Full-Screen is open!).
+priv fn activate_video_playback(
+    mut s: AppState,
+    play_tx: std.sync.Sink<PlayJob>,
+) needs { VideoNative } {
+    if !s.current_media.has_video || s.current_media.mv_id.is_empty() {
+        stop_video_playback(mut s, true)
+        return
+    }
+    let .Some(cs) = s.current_song else { return }
+    s.video_mode_active = true
+    if !s.full_player_open {
+        // Keep preference remembered, but never decode hidden video frames while browsing Home/Library!
+        stop_video_playback(mut s, false)
+        return
+    }
+    let mv_id = s.current_media.mv_id.clone()
+    let pos_ms = s.position_ms
+    let need_audio_switch = mv_id != cs.id && s.current_video_id != mv_id
+    if s.current_video_id == mv_id && !s.current_video_url.is_empty() && !need_audio_switch {
+        s.video_loading = true
+        s.video_has_frame = false
+        s.video_frame_seq = 0
+        let _ = video_start(s.current_video_url, pos_ms, s.settings.tempo)
+        return
+    }
+    s.video_loading = true
+    s.video_has_frame = false
+    s.video_frame_seq = 0
+    let _ = play_tx.try_send(PlayJob.ResolveAndPlayVideo {
+        song_id: cs.id.clone()
+        mv_id
+        need_audio_switch
+        seek_ms: pos_ms
+        quality: s.settings.audio_quality
+        tempo: s.settings.tempo
+        pitch: s.settings.pitch
+        skip_silence: s.settings.skip_silence
+        normalize: s.settings.normalize_audio
+        volume: if s.muted { 0.0 } else { s.settings.volume }
+        eq_preset: s.settings.eq_preset
+        eq_bass_db: s.settings.eq_bass_db
+        eq_treble_db: s.settings.eq_treble_db
+        buffer_frames: s.settings.buffer_frames
+        track_gen: s.active_track_gen
+        cookie: s.settings.cookie.clone()
+    })
+}
+
+/// Switches cleanly between Song (studio audio + album art, 0 video RAM) and Music Video (synced 16:9 video)!
+priv fn set_video_mode(
+    mut s: AppState,
+    enabled: bool,
+    play_tx: std.sync.Sink<PlayJob>,
+    art_tx: std.sync.Sink<ArtJob>,
+) needs { sql.Db, std.sys.Clock, AudioNative, VideoNative, DiscordNative } {
+    if enabled {
+        if !s.current_media.has_video || s.current_media.mv_id.is_empty() {
+            show_toast(mut s, "No music video available for this track")
+            return
+        }
+        s.prefer_video_mode = true
+        s.full_player_open = true
+        s.overlay = .None
+        s.context_sub_playlists = false
+        activate_video_playback(mut s, play_tx)
+        save_playback_session(s)
+    } else {
+        s.prefer_video_mode = false
+        let was_counterpart_audio = s.video_mode_active
+            && !s.current_media.is_video_native
+            && !s.current_media.song_id.is_empty()
+            && s.current_video_id == s.current_media.mv_id
+            && s.current_media.mv_id != s.current_media.song_id
+        stop_video_playback(mut s, true)
+        s.pending_trim_ticks = 6
+        request_hd_art_if_fullscreen(s, art_tx)
+        if was_counterpart_audio {
+            if s.current_song is .Some(cs) {
+                let resume_ms = s.position_ms
+                if s.audio_state == .Paused || s.audio_state == .Stopped {
+                    audio_stop()
+                    s.current_stream_url = ""
+                    s.paused_seek_dirty = true
+                } else {
+                    audio_stop()
+                    s.audio_state = .Buffering
+                    s.current_stream_url = ""
+                    let _ = play_tx.try_send(PlayJob.ResolveAndPlay {
+                        song: cs.clone()
+                        seek_ms: resume_ms
+                        quality: s.settings.audio_quality
+                        tempo: s.settings.tempo
+                        pitch: s.settings.pitch
+                        skip_silence: s.settings.skip_silence
+                        normalize: s.settings.normalize_audio
+                        volume: if s.muted { 0.0 } else { s.settings.volume }
+                        eq_preset: s.settings.eq_preset
+                        eq_bass_db: s.settings.eq_bass_db
+                        eq_treble_db: s.settings.eq_treble_db
+                        buffer_frames: s.settings.buffer_frames
+                        cached_url: ""
+                        force_refresh: false
+                        cookie: s.settings.cookie.clone()
+                    })
+                }
+            }
+        }
+        save_playback_session(s)
+    }
+}
+
 /// Pre-resolves the upcoming track's stream URL AND pre-warms the next 3 tracks' covers (memory-safe!)
 /// so pressing Next in any large playlist starts BOTH audio AND icon instantaneously!
 priv fn prefetch_next_track(mut s: AppState, play_tx: std.sync.Sink<PlayJob>, art_tx: std.sync.Sink<ArtJob>) {
@@ -614,8 +740,13 @@ priv fn restore_playback_session(
         s.full_player_open = sess.full_player_open
         s.now_playing_tab = sess.now_playing_tab
 
-        // Pre-warm audio stream URL in RAM so hitting Play resumes at exact timestamp in ~85ms!
+        // Pre-warm audio stream URL + instant Song/Video counterpart check (~200ms, never waits for Cloud Library!)
         if !sid.starts_with("local:") {
+            let _ = play_tx.try_send(PlayJob.CheckTrackMedia {
+                video_id: sid.clone()
+                track_gen: tgen
+                cookie: s.settings.cookie.clone()
+            })
             let _ = play_tx.try_send(PlayJob.PreResolveNext {
                 song_id: sid.clone()
                 quality: s.settings.audio_quality
@@ -731,13 +862,14 @@ priv fn seek_playback_to(
     jobs: std.sync.Sink<WorkerJob>,
     play_tx: std.sync.Sink<PlayJob>,
     art_tx: std.sync.Sink<ArtJob>,
-) needs { sql.Db, std.sys.Clock, AudioNative, DiscordNative, WindowNative } {
+) needs { sql.Db, std.sys.Clock, AudioNative, VideoNative, DiscordNative, WindowNative } {
     let clamped = std.num.clamp<i64>(target_ms, 0, std.num.max<i64>(s.duration_ms, target_ms))
     s.position_ms = clamped
     s.lyrics_scroll_offset = 0.0
     s.lyrics_last_scroll_ms = 0
     if s.audio_state == .Paused || s.audio_state == .Stopped {
         audio_stop()
+        if s.video_mode_active { stop_video_playback(mut s, false) }
         s.audio_state = .Paused
         s.paused_seek_dirty = true
         s.eq_bands = [0.0, 0.0, 0.0, 0.0, 0.0]
@@ -760,6 +892,12 @@ priv fn seek_playback_to(
             s.settings.eq_treble_db,
             s.settings.buffer_frames,
         )
+        if s.video_mode_active && s.full_player_open && !s.current_video_url.is_empty() {
+            s.video_loading = true
+            s.video_has_frame = false
+            s.video_frame_seq = 0
+            let _ = video_start(s.current_video_url, clamped, s.settings.tempo)
+        }
         s.audio_state = .Buffering
         sync_discord_presence(s)
         save_playback_session(s)
@@ -775,15 +913,17 @@ priv fn start_playing_song(
     jobs: std.sync.Sink<WorkerJob>,
     play_tx: std.sync.Sink<PlayJob>,
     art_tx: std.sync.Sink<ArtJob>,
-) needs { sql.Db, std.sys.Clock, AudioNative, DiscordNative, WindowNative } {
-    // 1. Cut off old audio immediately AND bump atomic track_gen so workers drop ALL stale lyrics/related/HD art in 0ms!
+) needs { sql.Db, std.sys.Clock, AudioNative, VideoNative, DiscordNative, WindowNative } {
+    // 1. Cut off old audio & video immediately AND bump atomic track_gen so workers drop ALL stale work in 0ms!
     audio_stop()
+    stop_video_playback(mut s, true)
     let tgen = win_bump_track_gen()
     s.active_track_gen = tgen
     s.pending_record_play = seek_ms == 0
     s.eq_bands = [0.0, 0.0, 0.0, 0.0, 0.0]
     s.lyrics_scroll_offset = 0.0
     s.lyrics_last_scroll_ms = 0
+    s.current_media = TrackMediaInfo {}
 
     let hydrated = move song
     for ls in s.library_songs {
@@ -892,7 +1032,7 @@ priv fn enqueue_and_play(
     jobs: std.sync.Sink<WorkerJob>,
     play_tx: std.sync.Sink<PlayJob>,
     art_tx: std.sync.Sink<ArtJob>,
-) needs { sql.Db, std.sys.Clock, AudioNative, DiscordNative, WindowNative } {
+) needs { sql.Db, std.sys.Clock, AudioNative, VideoNative, DiscordNative, WindowNative } {
     if songs.is_empty() { return }
     let orig = move songs
     // Preserve s.shuffle_on universally across the ENTIRE app (clicking a single track NEVER silently turns shuffle off!)
@@ -932,7 +1072,7 @@ priv fn enqueue_and_play(
     start_playing_song(mut s, move first, 0, jobs, play_tx, art_tx)
 }
 
-priv fn advance_track(mut s: AppState, forward: bool, jobs: std.sync.Sink<WorkerJob>, play_tx: std.sync.Sink<PlayJob>, art_tx: std.sync.Sink<ArtJob>) needs { sql.Db, std.sys.Clock, AudioNative, DiscordNative, WindowNative } {
+priv fn advance_track(mut s: AppState, forward: bool, jobs: std.sync.Sink<WorkerJob>, play_tx: std.sync.Sink<PlayJob>, art_tx: std.sync.Sink<ArtJob>) needs { sql.Db, std.sys.Clock, AudioNative, VideoNative, DiscordNative, WindowNative } {
     if s.queue.is_empty() { return }
     if forward {
         if s.repeat_mode == .One {
@@ -981,10 +1121,11 @@ priv fn advance_track(mut s: AppState, forward: bool, jobs: std.sync.Sink<Worker
     }
 }
 
-priv fn reapply_audio_effects(mut s: AppState, jobs: std.sync.Sink<WorkerJob>, play_tx: std.sync.Sink<PlayJob>, art_tx: std.sync.Sink<ArtJob>) needs { sql.Db, std.sys.Clock, AudioNative, DiscordNative, WindowNative } {
+priv fn reapply_audio_effects(mut s: AppState, jobs: std.sync.Sink<WorkerJob>, play_tx: std.sync.Sink<PlayJob>, art_tx: std.sync.Sink<ArtJob>) needs { sql.Db, std.sys.Clock, AudioNative, VideoNative, DiscordNative, WindowNative } {
     if s.current_song is .Some(cs) {
         if s.audio_state == .Paused {
             audio_stop()
+            if s.video_mode_active { stop_video_playback(mut s, false) }
             s.paused_seek_dirty = true
             return
         }
@@ -1003,6 +1144,9 @@ priv fn reapply_audio_effects(mut s: AppState, jobs: std.sync.Sink<WorkerJob>, p
                 s.settings.eq_treble_db,
                 s.settings.buffer_frames,
             )
+            if s.video_mode_active && s.full_player_open && !s.current_video_url.is_empty() {
+                let _ = video_start(s.current_video_url, pos, s.settings.tempo)
+            }
             s.audio_state = .Buffering
         } else {
             start_playing_song(mut s, cs.clone(), pos, jobs, play_tx, art_tx)
@@ -1024,7 +1168,7 @@ priv fn push_nav(mut s: AppState, target: Screen) {
     }
 }
 
-priv fn navigate_back(mut s: AppState, art_tx: std.sync.Sink<ArtJob>) needs { sql.Db } {
+priv fn navigate_back(mut s: AppState, art_tx: std.sync.Sink<ArtJob>) needs { sql.Db, VideoNative } {
     if s.overlay != .None {
         s.overlay = .None
         s.context_sub_playlists = false
@@ -1032,6 +1176,7 @@ priv fn navigate_back(mut s: AppState, art_tx: std.sync.Sink<ArtJob>) needs { sq
     }
     if s.full_player_open {
         s.full_player_open = false
+        if s.video_mode_active { stop_video_playback(mut s, false) }
         return
     }
     if !s.nav_stack.is_empty() {
@@ -1045,13 +1190,14 @@ priv fn navigate_back(mut s: AppState, art_tx: std.sync.Sink<ArtJob>) needs { sq
     }
 }
 
-priv fn navigate_forward(mut s: AppState, art_tx: std.sync.Sink<ArtJob>) needs { sql.Db } {
+priv fn navigate_forward(mut s: AppState, art_tx: std.sync.Sink<ArtJob>) needs { sql.Db, VideoNative } {
     if !s.fwd_stack.is_empty() {
         let nxt = s.fwd_stack.pop() catch { _ => return }
         if nxt != s.screen {
             s.nav_stack.push(s.screen)
             s.screen = nxt
             s.overlay = .None
+            if s.full_player_open && s.video_mode_active { stop_video_playback(mut s, false) }
             s.full_player_open = false
             ensure_screen_art_loaded(mut s, art_tx)
             save_playback_session(s)
@@ -1080,7 +1226,7 @@ priv fn media_resume_or_play(
     jobs: std.sync.Sink<WorkerJob>,
     play_tx: std.sync.Sink<PlayJob>,
     art_tx: std.sync.Sink<ArtJob>,
-) needs { sql.Db, std.sys.Clock, AudioNative, DiscordNative, WindowNative } {
+) needs { sql.Db, std.sys.Clock, AudioNative, VideoNative, DiscordNative, WindowNative } {
     if s.audio_state == .Playing || s.audio_state == .Buffering { return }
     if s.audio_state == .Paused {
         if s.paused_seek_dirty || s.current_stream_url.is_empty() || audio_state() != .Paused {
@@ -1099,6 +1245,9 @@ priv fn media_resume_or_play(
                     s.settings.eq_treble_db,
                     s.settings.buffer_frames,
                 )
+                if s.video_mode_active && s.full_player_open && !video_is_active() {
+                    activate_video_playback(mut s, play_tx)
+                }
                 s.audio_state = .Buffering
                 sync_discord_presence(s)
             } else if s.current_song is .Some(cs) {
@@ -1106,6 +1255,9 @@ priv fn media_resume_or_play(
             }
         } else {
             audio_resume()
+            if s.video_mode_active && s.full_player_open && !video_is_active() {
+                activate_video_playback(mut s, play_tx)
+            }
             s.audio_state = .Playing
             sync_discord_presence(s)
         }
@@ -1120,7 +1272,7 @@ priv fn media_toggle_play_pause(
     jobs: std.sync.Sink<WorkerJob>,
     play_tx: std.sync.Sink<PlayJob>,
     art_tx: std.sync.Sink<ArtJob>,
-) needs { sql.Db, std.sys.Clock, AudioNative, DiscordNative, WindowNative } {
+) needs { sql.Db, std.sys.Clock, AudioNative, VideoNative, DiscordNative, WindowNative } {
     if s.audio_state == .Playing || s.audio_state == .Buffering {
         media_pause_playback(mut s)
     } else {
@@ -1128,8 +1280,9 @@ priv fn media_toggle_play_pause(
     }
 }
 
-priv fn media_stop_playback(mut s: AppState) needs { sql.Db, std.sys.Clock, AudioNative, DiscordNative } {
+priv fn media_stop_playback(mut s: AppState) needs { sql.Db, std.sys.Clock, AudioNative, VideoNative, DiscordNative } {
     audio_stop()
+    if s.video_mode_active { stop_video_playback(mut s, false) }
     s.audio_state = .Paused
     s.position_ms = 0
     s.paused_seek_dirty = true
@@ -1145,7 +1298,7 @@ priv fn handle_msg(
     jobs: std.sync.Sink<WorkerJob>,
     play_tx: std.sync.Sink<PlayJob>,
     art_tx: std.sync.Sink<ArtJob>,
-) needs { sql.Db, std.sys.Clock, std.sys.Fs, AudioNative, DiscordNative, WindowNative } {
+) needs { sql.Db, std.sys.Clock, std.sys.Fs, AudioNative, VideoNative, DiscordNative, WindowNative } {
     match move msg {
         .NoOp => {}
         .Tick => {
@@ -1273,6 +1426,7 @@ priv fn handle_msg(
         .Navigate { screen } => {
             push_nav(mut s, screen)
             s.overlay = .None
+            if s.full_player_open && s.video_mode_active { stop_video_playback(mut s, false) }
             s.full_player_open = false
             if screen == .Explore && s.explore_sections.is_empty() && !s.explore_loading {
                 s.explore_loading = true
@@ -1939,14 +2093,36 @@ priv fn handle_msg(
             s.full_player_open = !s.full_player_open
             s.overlay = .None
             s.context_sub_playlists = false
-            request_hd_art_if_fullscreen(s, art_tx)
+            if s.full_player_open {
+                if s.video_mode_active && s.current_media.has_video {
+                    activate_video_playback(mut s, play_tx)
+                } else {
+                    request_hd_art_if_fullscreen(s, art_tx)
+                }
+            } else if s.video_mode_active {
+                stop_video_playback(mut s, false)
+            }
             save_playback_session(s)
+        }
+        .SetVideoMode { enabled } => {
+            set_video_mode(mut s, enabled, play_tx, art_tx)
+        }
+        .ToggleVideoMode => {
+            if s.video_mode_active && s.full_player_open {
+                set_video_mode(mut s, false, play_tx, art_tx)
+            } else {
+                set_video_mode(mut s, true, play_tx, art_tx)
+            }
         }
         .OpenOverlay { overlay } => {
             if overlay == .FullPlayer {
                 s.full_player_open = true
                 s.overlay = .None
-                request_hd_art_if_fullscreen(s, art_tx)
+                if s.video_mode_active && s.current_media.has_video {
+                    activate_video_playback(mut s, play_tx)
+                } else {
+                    request_hd_art_if_fullscreen(s, art_tx)
+                }
             } else {
                 s.overlay = overlay
             }
@@ -1956,6 +2132,7 @@ priv fn handle_msg(
                 s.overlay = .None
                 s.context_sub_playlists = false
             } else {
+                if s.full_player_open && s.video_mode_active { stop_video_playback(mut s, false) }
                 s.full_player_open = false
             }
         }
@@ -1978,7 +2155,11 @@ priv fn handle_msg(
                 s.full_player_open = true
                 s.overlay = .None
                 s.now_playing_tab = .Lyrics
-                request_hd_art_if_fullscreen(s, art_tx)
+                if s.video_mode_active && s.current_media.has_video {
+                    activate_video_playback(mut s, play_tx)
+                } else {
+                    request_hd_art_if_fullscreen(s, art_tx)
+                }
             } else {
                 s.now_playing_tab = if s.now_playing_tab == .Lyrics { .UpNext } else { .Lyrics }
             }
@@ -2348,7 +2529,7 @@ priv fn drain_worker_events(
     play_tx: std.sync.Sink<PlayJob>,
     art_tx: std.sync.Sink<ArtJob>,
     mut runner: ui.app.Runner<ui.app.Main, Msg>,
-) -> bool needs { ui.WindowHost, sql.Db, std.sys.Clock, AudioNative, DiscordNative, WindowNative } {
+) -> bool needs { ui.WindowHost, sql.Db, std.sys.Clock, AudioNative, VideoNative, DiscordNative, WindowNative } {
     let any = false
 
     // Regenerate silky 96x54 GPU frosted blurred Maple backdrop whenever cover seed, mosaic, theme, or translucency changes
@@ -2718,7 +2899,19 @@ priv fn drain_worker_events(
                             show_toast(mut s, "Could not sync rating with YouTube Music")
                         }
                     }
-                    .RelatedLoaded { video_id, sections, track_gen } => {
+                    .MediaInfoLoaded { video_id, media } => {
+                        let is_current = match s.current_song {
+                            .Some(cs) => cs.id == video_id
+                            .None => false
+                        }
+                        if is_current {
+                            s.current_media = move media
+                            if s.current_media.has_video && s.prefer_video_mode && s.full_player_open && !s.video_mode_active {
+                                activate_video_playback(mut s, play_tx)
+                            }
+                        }
+                    }
+                    .RelatedLoaded { video_id, sections, media, track_gen } => {
                         let is_current = track_gen == s.active_track_gen && match s.current_song {
                             .Some(cs) => cs.id == video_id
                             .None => false
@@ -2727,6 +2920,13 @@ priv fn drain_worker_events(
                             s.related_loading = false
                             prefetch_sections_art(mut s, sections.view_of(), art_tx)
                             s.related_sections = move sections
+                            if media.has_video || !s.current_media.has_video {
+                                s.current_media = move media
+                            }
+                            // If user prefers Video mode & is viewing Full-Screen, auto-engage video when available!
+                            if s.current_media.has_video && s.prefer_video_mode && s.full_player_open && !s.video_mode_active {
+                                activate_video_playback(mut s, play_tx)
+                            }
                         }
                     }
                     .LocalFolderScanned { songs } => {
@@ -2807,6 +3007,38 @@ priv fn drain_worker_events(
                                     })
                                 }
                             }
+                        }
+                    }
+                    .VideoStreamReady { song_id, mv_id, video_url, audio_url, duration_sec, audio_switched, track_gen } => {
+                        let matches_cur = track_gen == s.active_track_gen && s.video_mode_active && match s.current_song {
+                            .Some(cs) => cs.id == song_id
+                            .None => false
+                        }
+                        if matches_cur {
+                            s.current_video_url = video_url
+                            s.current_video_id = mv_id
+                            if audio_switched && !audio_url.is_empty() {
+                                s.current_stream_url = audio_url
+                                s.audio_state = .Buffering
+                                if duration_sec > 0 {
+                                    s.duration_ms = (duration_sec * 1000).to_i64()
+                                }
+                            }
+                            if !s.full_player_open {
+                                stop_video_playback(mut s, false)
+                            }
+                        } else {
+                            video_stop()
+                        }
+                    }
+                    .VideoStreamFailed { song_id, track_gen, error } => {
+                        let matches_cur = track_gen == s.active_track_gen && match s.current_song {
+                            .Some(cs) => cs.id == song_id
+                            .None => false
+                        }
+                        if matches_cur {
+                            stop_video_playback(mut s, true)
+                            show_toast(mut s, error)
                         }
                     }
                     .NextStreamPrefetched { song_id, stream_url } => {
@@ -3230,6 +3462,13 @@ priv fn apply_demo_mode_if_requested(mut s: AppState) needs { std.sys.Env } {
     if mode == "lyrics" {
         s.full_player_open = true
         s.now_playing_tab = .Lyrics
+        s.current_media = TrackMediaInfo { song_id: "whip1", mv_id: "4NRXx6U8ABQ", has_video: true, is_video_native: false }
+    } else if mode == "video" {
+        s.full_player_open = true
+        s.now_playing_tab = .Lyrics
+        s.current_media = TrackMediaInfo { song_id: "whip1", mv_id: "4NRXx6U8ABQ", has_video: true, is_video_native: false }
+        s.video_mode_active = true
+        s.video_loading = true
     } else if mode == "lyrics_inst" {
         s.full_player_open = true
         s.now_playing_tab = .Lyrics
@@ -3322,9 +3561,11 @@ priv fn apply_demo_mode_if_requested(mut s: AppState) needs { std.sys.Env } {
 }
 
 pub fn main() -> u8 {
-    provide { http.Client.Host, ui.WindowHost, AudioNative, DiscordNative, WindowNative } {
+    provide { http.Client.Host, ui.WindowHost, AudioNative, VideoNative, DiscordNative, WindowNative } {
         audio_init()
         defer audio_shutdown()
+        video_init()
+        defer video_shutdown()
         discord_init()
         defer discord_shutdown()
 
@@ -3385,7 +3626,7 @@ priv fn run_app_with_db(
     art_cache_dir: str,
     auth_profile_dir: str,
     signin_script_path: str,
-) -> u8 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks, sql.Db, ui.WindowHost, AudioNative, DiscordNative, WindowNative } {
+) -> u8 needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks, sql.Db, ui.WindowHost, AudioNative, VideoNative, DiscordNative, WindowNative } {
     let state = AppState {
         data_dir: data_dir.clone()
         db_path: db_path.clone()
@@ -3508,6 +3749,33 @@ priv fn run_app_with_db(
             if opened {
                 if drain_worker_events(mut state, events_ch, jobs_tx, play_tx, art_tx, mut r) {
                     r.invalidate(ui.app.MAIN)
+                }
+                // Upload decoded 640x360 RGBA music video frame into ONE reusable GPU texture (0 bytes RAM in Song mode!)
+                if state.full_player_open && state.video_mode_active && video_is_active() {
+                    if state.video_frame_buf.len() != VIDEO_FRAME_BYTES {
+                        let nb = Vec.with_capacity<u8>(VIDEO_FRAME_BYTES)
+                        for _ in 0..VIDEO_FRAME_BYTES { nb.push(0u8) }
+                        state.video_frame_buf = move nb
+                    }
+                    let next_seq = video_poll_frame(mut state.video_frame_buf, state.video_frame_seq)
+                    if next_seq != 0u64 {
+                        let prev = state.video_frame_img
+                        let next_id = ui.ImageId.none()
+                        let _ = r.with_window(ui.app.MAIN) { mut sh =>
+                            next_id = if ui.ImageId.is_none(prev) {
+                                sh.upload_image(state.video_frame_buf.view_of(), VIDEO_FRAME_W, VIDEO_FRAME_H)
+                            } else {
+                                sh.replace_image(prev, state.video_frame_buf.view_of(), VIDEO_FRAME_W, VIDEO_FRAME_H)
+                            }
+                        }
+                        if !ui.ImageId.is_none(next_id) {
+                            state.video_frame_img = next_id
+                            state.video_frame_seq = next_seq
+                            state.video_has_frame = true
+                            state.video_loading = false
+                            r.invalidate(ui.app.MAIN)
+                        }
+                    }
                 }
             }
             if r.window(ui.app.MAIN) is .Some(info) {
@@ -3642,9 +3910,10 @@ priv fn run_app_with_db(
             }
             r.sh.clear()
             r.sh.window(ui.app.MAIN, win_title, 1360.0, 820.0)
-            // Adaptive tick: 33ms for live syllable lyrics & smooth lyrics auto-recenter, 80ms while playing, 250ms when idle!
+            // Adaptive tick: 33ms for live syllable lyrics / 24fps music video / auto-recenter, 80ms playing, 250ms idle!
+            let video_anim = state.full_player_open && state.video_mode_active && (state.audio_state == .Playing || state.video_loading)
             let lyrics_anim = state.full_player_open && state.now_playing_tab == .Lyrics && (state.audio_state == .Playing || std.f32.abs(state.lyrics_scroll_offset) > 0.01)
-            let tick_ms: i64 = if lyrics_anim {
+            let tick_ms: i64 = if video_anim || lyrics_anim {
                 33i64
             } else if state.audio_state == .Playing || state.audio_state == .Buffering {
                 80i64
@@ -3727,7 +3996,8 @@ priv fn run_app_with_db(
         }
         save_playback_session(state)
         db_flush_for_exit()
-        // 3) Immediately silence audio & terminate ffmpeg.exe + clear Discord Rich Presence (~5–25ms)
+        // 3) Immediately silence audio & kill any ffmpeg.exe (audio + video) + clear Discord Rich Presence (~5–25ms)
+        video_shutdown()
         audio_stop()
         discord_shutdown()
         // 4) Close D3D12 window cleanly and exit process without blocking 5–30s on queued HTTP/artwork workers!

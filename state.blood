@@ -116,6 +116,8 @@ pub enum Msg {
     StartRadioFromCurrent
     // Ambient Now Playing & Overlays
     ToggleFullPlayer
+    SetVideoMode { pub enabled: bool }
+    ToggleVideoMode
     OpenOverlay { pub overlay: PlayerOverlay }
     CloseOverlay
     SetNowPlayingTab { pub tab: NowPlayingTab }
@@ -297,6 +299,18 @@ pub struct AppState {
     pub eq_bands: [f32; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
     pub related_loading: bool = false
     pub related_sections: Vec<HomeSection> = []
+
+    // Music Video Toggle (zero RAM overhead in Song mode — buffers allocated ONLY when Video is actively showing!)
+    pub current_media: TrackMediaInfo = TrackMediaInfo {}
+    pub prefer_video_mode: bool = false
+    pub video_mode_active: bool = false
+    pub video_loading: bool = false
+    pub current_video_url: str = ""
+    pub current_video_id: str = ""
+    pub video_frame_img: ui.ImageId = ui.ImageId.none()
+    pub video_frame_seq: u64 = 0
+    pub video_frame_buf: Vec<u8> = []
+    pub video_has_frame: bool = false
 
     // Dynamic Word-by-Word Lyrics
     pub show_lyrics_translation: bool = false

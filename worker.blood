@@ -66,6 +66,29 @@ pub enum PlayJob {
         pub quality: AudioQuality
         pub cookie: str
     }
+    ResolveAndPlayVideo {
+        pub song_id: str
+        pub mv_id: str
+        pub need_audio_switch: bool
+        pub seek_ms: i64
+        pub quality: AudioQuality
+        pub tempo: f32
+        pub pitch: f32
+        pub skip_silence: bool
+        pub normalize: bool
+        pub volume: f32
+        pub eq_preset: EqPreset
+        pub eq_bass_db: f32
+        pub eq_treble_db: f32
+        pub buffer_frames: u64
+        pub track_gen: i32
+        pub cookie: str
+    }
+    CheckTrackMedia {
+        pub video_id: str
+        pub track_gen: i32
+        pub cookie: str
+    }
     Shutdown
 }
 
@@ -98,10 +121,13 @@ pub enum WorkerEvent {
     PlaylistSongsAppended { pub playlist_id: str, pub songs: Vec<Song>, pub done: bool }
     CloudLikedSongsAppended { pub songs: Vec<Song>, pub done: bool }
     LikeStatusSynced { pub song_id: str, pub status: i32, pub ok: bool }
-    RelatedLoaded { pub video_id: str, pub sections: Vec<HomeSection>, pub track_gen: i32 }
+    RelatedLoaded { pub video_id: str, pub sections: Vec<HomeSection>, pub media: TrackMediaInfo, pub track_gen: i32 }
+    MediaInfoLoaded { pub video_id: str, pub media: TrackMediaInfo }
     LocalFolderScanned { pub songs: Vec<Song> }
     StreamStarted { pub song_id: str, pub stream_url: str, pub duration_sec: u64 }
     StreamFailed { pub song_id: str, pub error: str }
+    VideoStreamReady { pub song_id: str, pub mv_id: str, pub video_url: str, pub audio_url: str, pub duration_sec: u64, pub audio_switched: bool, pub track_gen: i32 }
+    VideoStreamFailed { pub song_id: str, pub track_gen: i32, pub error: str }
     NextStreamPrefetched { pub song_id: str, pub stream_url: str }
     AutoPlayQueue { pub songs: Vec<Song>, pub shuffle: bool, pub context: str, pub cache_playlist: Option<PlaylistDetail> }
     LyricsLoaded { pub doc: LyricsDoc, pub track_gen: i32 }
@@ -419,9 +445,9 @@ pub fn worker_loop(
             }
             .FetchRelated { video_id, cookie, track_gen } => {
                 if track_gen > 0i32 && win_track_gen() != track_gen { continue }
-                let secs = fetch_related_items(video_id, cookie)
+                let (secs, media) = fetch_related_and_media_info(video_id, cookie)
                 if track_gen > 0i32 && win_track_gen() != track_gen { continue }
-                let _ = events.try_send(WorkerEvent.RelatedLoaded { video_id, sections: move secs, track_gen })
+                let _ = events.try_send(WorkerEvent.RelatedLoaded { video_id, sections: move secs, media: move media, track_gen })
             }
             .ScanLocalFolder { dir } => {
                 let songs = scan_local_music_dir(dir)
@@ -517,10 +543,14 @@ pub fn worker_loop(
 pub fn play_worker_loop(
     play_jobs: std.sync.Channel<PlayJob>,
     events: std.sync.Sink<WorkerEvent>,
-) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, AudioNative } {
+) needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Clock, AudioNative, VideoNative, WindowNative } {
     let visitor_data = fetch_yt_visitor_data()
     let stream_cache: Map<str, (str, u64, i64)> = Map.new()
     let stream_cache_keys: Vec<str> = []
+    let video_cache: Map<str, (str, str, u64, i64)> = Map.new()
+    let video_cache_keys: Vec<str> = []
+    let media_cache: Map<str, TrackMediaInfo> = Map.new()
+    let media_cache_keys: Vec<str> = []
     let pending: Option<PlayJob> = .None
     let shutdown_req = false
 
@@ -541,7 +571,9 @@ pub fn play_worker_loop(
                         .ResolveAndPlay { song, seek_ms, quality, tempo, pitch, skip_silence, normalize, volume, eq_preset, eq_bass_db, eq_treble_db, buffer_frames, cached_url, force_refresh, cookie } => {
                             cur_job = PlayJob.ResolveAndPlay { song, seek_ms, quality, tempo, pitch, skip_silence, normalize, volume, eq_preset, eq_bass_db, eq_treble_db, buffer_frames, cached_url, force_refresh, cookie }
                         }
+                        .ResolveAndPlayVideo { .. } => {}
                         .PreResolveNext { .. } => {}
+                        .CheckTrackMedia { .. } => {}
                     }
                     .Err(_) => break
                 }
@@ -598,7 +630,12 @@ pub fn play_worker_loop(
                                 pending = .Some(PlayJob.ResolveAndPlay { song: ns, seek_ms: nsk, quality: nq, tempo: nt, pitch: np, skip_silence: nss, normalize: nn, volume: nv, eq_preset: neq, eq_bass_db: nb, eq_treble_db: ntr, buffer_frames: nbf, cached_url: ncu, force_refresh: nfr, cookie: nck })
                                 superseded = true
                             }
+                            .ResolveAndPlayVideo { song_id: vsid, mv_id: vmid, need_audio_switch: vnas, seek_ms: vsk, quality: vq, tempo: vt, pitch: vp, skip_silence: vss, normalize: vn, volume: vv, eq_preset: veq, eq_bass_db: vb, eq_treble_db: vtr, buffer_frames: vbf, track_gen: vtg, cookie: vck } => {
+                                pending = .Some(PlayJob.ResolveAndPlayVideo { song_id: vsid, mv_id: vmid, need_audio_switch: vnas, seek_ms: vsk, quality: vq, tempo: vt, pitch: vp, skip_silence: vss, normalize: vn, volume: vv, eq_preset: veq, eq_bass_db: vb, eq_treble_db: vtr, buffer_frames: vbf, track_gen: vtg, cookie: vck })
+                                superseded = true
+                            }
                             .PreResolveNext { .. } => {}
+                            .CheckTrackMedia { .. } => {}
                         }
                         .Err(_) => break
                     }
@@ -618,12 +655,73 @@ pub fn play_worker_loop(
                             stream_url: play_target
                             duration_sec: resolved_dur
                         })
+                        // Fast ~200ms Song <-> Music Video detection right after audio starts (0ms audio delay, never blocked by library/lyrics!)
+                        if !song.id.starts_with("local:") {
+                            let check_gen = win_track_gen()
+                            if media_cache.lookup(song.id) is .Some(cached_m) {
+                                let _ = events.try_send(WorkerEvent.MediaInfoLoaded { video_id: song.id.clone(), media: cached_m.clone() })
+                            } else {
+                                let preempt = false
+                                match play_jobs.try_recv() {
+                                    .Ok(nxt) => match move nxt {
+                                        .Shutdown => { shutdown_req = true; preempt = true }
+                                        .ResolveAndPlay { song: ns, seek_ms: nsk, quality: nq, tempo: nt, pitch: np, skip_silence: nss, normalize: nn, volume: nv, eq_preset: neq, eq_bass_db: nb, eq_treble_db: ntr, buffer_frames: nbf, cached_url: ncu, force_refresh: nfr, cookie: nck } => {
+                                            pending = .Some(PlayJob.ResolveAndPlay { song: ns, seek_ms: nsk, quality: nq, tempo: nt, pitch: np, skip_silence: nss, normalize: nn, volume: nv, eq_preset: neq, eq_bass_db: nb, eq_treble_db: ntr, buffer_frames: nbf, cached_url: ncu, force_refresh: nfr, cookie: nck })
+                                            preempt = true
+                                        }
+                                        .ResolveAndPlayVideo { song_id: vsid, mv_id: vmid, need_audio_switch: vnas, seek_ms: vsk, quality: vq, tempo: vt, pitch: vp, skip_silence: vss, normalize: vn, volume: vv, eq_preset: veq, eq_bass_db: vb, eq_treble_db: vtr, buffer_frames: vbf, track_gen: vtg, cookie: vck } => {
+                                            pending = .Some(PlayJob.ResolveAndPlayVideo { song_id: vsid, mv_id: vmid, need_audio_switch: vnas, seek_ms: vsk, quality: vq, tempo: vt, pitch: vp, skip_silence: vss, normalize: vn, volume: vv, eq_preset: veq, eq_bass_db: vb, eq_treble_db: vtr, buffer_frames: vbf, track_gen: vtg, cookie: vck })
+                                            preempt = true
+                                        }
+                                        .PreResolveNext { .. } => {}
+                                        .CheckTrackMedia { .. } => {}
+                                    }
+                                    .Err(_) => {}
+                                }
+                                if !preempt && win_track_gen() == check_gen {
+                                    let mi = fetch_track_media_info(song.id, cookie)
+                                    if media_cache_keys.len() >= 64 {
+                                        let old = media_cache_keys[0].clone()
+                                        let nk: Vec<str> = []
+                                        for i in 1..media_cache_keys.len() { nk.push(media_cache_keys[i].clone()) }
+                                        media_cache_keys = move nk
+                                        let _ = media_cache.remove(old)
+                                    }
+                                    if !media_cache.contains(song.id) { media_cache_keys.push(song.id.clone()) }
+                                    media_cache.insert(song.id.clone(), mi.clone())
+                                    if win_track_gen() == check_gen {
+                                        let _ = events.try_send(WorkerEvent.MediaInfoLoaded { video_id: song.id.clone(), media: move mi })
+                                    }
+                                }
+                            }
+                        }
                     } else {
                         let _ = events.try_send(WorkerEvent.StreamFailed {
                             song_id: song.id.clone()
                             error: "Failed to start audio playback"
                         })
                     }
+                }
+            }
+            .CheckTrackMedia { video_id, track_gen, cookie } => {
+                if track_gen > 0i32 && win_track_gen() != track_gen { continue }
+                if video_id.is_empty() || video_id.starts_with("local:") { continue }
+                if media_cache.lookup(video_id) is .Some(cached_m) {
+                    let _ = events.try_send(WorkerEvent.MediaInfoLoaded { video_id, media: cached_m.clone() })
+                    continue
+                }
+                let mi = fetch_track_media_info(video_id, cookie)
+                if media_cache_keys.len() >= 64 {
+                    let old = media_cache_keys[0].clone()
+                    let nk: Vec<str> = []
+                    for i in 1..media_cache_keys.len() { nk.push(media_cache_keys[i].clone()) }
+                    media_cache_keys = move nk
+                    let _ = media_cache.remove(old)
+                }
+                if !media_cache.contains(video_id) { media_cache_keys.push(video_id.clone()) }
+                media_cache.insert(video_id.clone(), mi.clone())
+                if track_gen <= 0i32 || win_track_gen() == track_gen {
+                    let _ = events.try_send(WorkerEvent.MediaInfoLoaded { video_id, media: move mi })
                 }
             }
             .PreResolveNext { song_id, quality, cookie } => {
@@ -637,7 +735,12 @@ pub fn play_worker_loop(
                                 pending = .Some(PlayJob.ResolveAndPlay { song: ns, seek_ms: nsk, quality: nq, tempo: nt, pitch: np, skip_silence: nss, normalize: nn, volume: nv, eq_preset: neq, eq_bass_db: nb, eq_treble_db: ntr, buffer_frames: nbf, cached_url: ncu, force_refresh: nfr, cookie: nck })
                                 preempted = true
                             }
+                            .ResolveAndPlayVideo { song_id: vsid, mv_id: vmid, need_audio_switch: vnas, seek_ms: vsk, quality: vq, tempo: vt, pitch: vp, skip_silence: vss, normalize: vn, volume: vv, eq_preset: veq, eq_bass_db: vb, eq_treble_db: vtr, buffer_frames: vbf, track_gen: vtg, cookie: vck } => {
+                                pending = .Some(PlayJob.ResolveAndPlayVideo { song_id: vsid, mv_id: vmid, need_audio_switch: vnas, seek_ms: vsk, quality: vq, tempo: vt, pitch: vp, skip_silence: vss, normalize: vn, volume: vv, eq_preset: veq, eq_bass_db: vb, eq_treble_db: vtr, buffer_frames: vbf, track_gen: vtg, cookie: vck })
+                                preempted = true
+                            }
                             .PreResolveNext { .. } => {}
+                            .CheckTrackMedia { .. } => {}
                         }
                         .Err(_) => break
                     }
@@ -664,6 +767,69 @@ pub fn play_worker_loop(
                     let _ = events.try_send(WorkerEvent.NextStreamPrefetched {
                         song_id: song_id.clone()
                         stream_url: url
+                    })
+                }
+            }
+            .ResolveAndPlayVideo { song_id, mv_id, need_audio_switch, seek_ms, quality, tempo, pitch, skip_silence, normalize, volume, eq_preset, eq_bass_db, eq_treble_db, buffer_frames, track_gen, cookie } => {
+                if track_gen > 0i32 && win_track_gen() != track_gen { continue }
+                let now_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+                let v_url = ""
+                let a_url = ""
+                let dur: u64 = 0u64
+                if video_cache.lookup(mv_id) is .Some((vu, au, d, ts)) {
+                    if (now_s - ts) < 5400i64 {
+                        v_url = vu.clone()
+                        a_url = au.clone()
+                        dur = d
+                    }
+                }
+                if v_url.is_empty() {
+                    let (vu2, au2, d2) = resolve_video_and_audio_urls_cached(mv_id, quality, cookie, mut visitor_data)
+                    v_url = vu2
+                    a_url = au2
+                    dur = d2
+                    if !v_url.is_empty() {
+                        if video_cache_keys.len() >= 16 {
+                            let old = video_cache_keys[0].clone()
+                            let next_k: Vec<str> = []
+                            for i in 1..video_cache_keys.len() { next_k.push(video_cache_keys[i].clone()) }
+                            video_cache_keys = move next_k
+                            let _ = video_cache.remove(old)
+                        }
+                        if !video_cache.contains(mv_id) { video_cache_keys.push(mv_id.clone()) }
+                        video_cache.insert(mv_id.clone(), (v_url.clone(), a_url.clone(), dur, now_s))
+                    }
+                }
+                if track_gen > 0i32 && win_track_gen() != track_gen { continue }
+                if v_url.is_empty() {
+                    let _ = events.try_send(WorkerEvent.VideoStreamFailed {
+                        song_id
+                        track_gen
+                        error: "Music video stream unavailable"
+                    })
+                    continue
+                }
+                let switched_audio = false
+                if need_audio_switch && !a_url.is_empty() {
+                    let _ = audio_play(a_url, seek_ms, tempo, pitch, skip_silence, normalize, volume, eq_preset, eq_bass_db, eq_treble_db, buffer_frames)
+                    switched_audio = true
+                }
+                let vok = video_start(v_url, seek_ms, tempo)
+                if vok {
+                    let _ = events.try_send(WorkerEvent.VideoStreamReady {
+                        song_id
+                        mv_id
+                        video_url: v_url
+                        audio_url: a_url
+                        duration_sec: dur
+                        audio_switched: switched_audio
+                        track_gen
+                    })
+                } else {
+                    let _ = events.try_send(WorkerEvent.VideoStreamFailed {
+                        song_id
+                        track_gen
+                        error: "Could not start video decoder"
                     })
                 }
             }
