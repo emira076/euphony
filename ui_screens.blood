@@ -422,11 +422,6 @@ priv fn quick_pick_cell(mut v: ui.View<Msg>, key: str, mut s: AppState, p: Mater
         font: ui.Font.sized(13.5, if is_cur { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
         color: .Some(if is_cur { p.primary } else { p.text })
     })
-    let a_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
-        color: .Some(p.text_muted)
-        hover_color: .Some(p.text)
-    })
     let tag_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.text_muted) })
     v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 11.0, align: .Center, style: st }) { mut v =>
         if v.hover_within(v.scope_id()) {
@@ -819,7 +814,6 @@ pub fn draw_search_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPalet
 
 pub fn draw_album_screen(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPalette) {
     let muted = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.text_muted) })
-    let ar_link = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_MEDIUM), color: .Some(p.text_secondary), hover_color: .Some(p.text) })
     if s.detail_loading { v.text("ld", "Loading album...", muted); return }
     let .Some(detail_ro) = s.current_album else { v.text("em", "No album selected.", muted); return }
     let detail = detail_ro.clone()

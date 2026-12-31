@@ -3561,7 +3561,7 @@ priv fn apply_demo_mode_if_requested(mut s: AppState) needs { std.sys.Env } {
 }
 
 pub fn main() -> u8 {
-    provide { http.Client.Host, ui.WindowHost, AudioNative, VideoNative, DiscordNative, WindowNative } {
+    provide { tls.Unaudited, http.Client.Host, ui.WindowHost, AudioNative, VideoNative, DiscordNative, WindowNative } {
         audio_init()
         defer audio_shutdown()
         video_init()
@@ -3964,8 +3964,7 @@ priv fn run_app_with_db(
                         win_set_pointer_cursor(state.pointer_hovered)
                         // Immediately dispatch ANY visible art_tile whose texture wasn't loaded yet!
                         if !state.visible_missing_art.is_empty() {
-                            let pending = state.visible_missing_art.clone()
-                            state.visible_missing_art.clear()
+                            let pending = std.mem.take(mut state.visible_missing_art)
                             for u in pending {
                                 request_art_if_needed(mut state, u, art_tx)
                             }

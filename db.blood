@@ -1012,7 +1012,7 @@ pub fn deserialize_playlist_detail_cache(raw: str) -> Option<PlaylistDetail> {
 }
 
 test "sqlite library, playlists, history, and stats roundtrip" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         db_init_schema()?
         let s1 = Song { id: "dQw4w9WgXcQ", title: "Into the Night", artist: "YOASOBI", duration_sec: 263 }
         let s2 = Song { id: "lGro4KgwRIc", title: "Más Y Más", artist: "Jéja, Cartoon", duration_sec: 208 }

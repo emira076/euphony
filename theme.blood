@@ -1,7 +1,7 @@
 namespace innertune
 
 /// Maple-inspired high-contrast minimal desktop theme palette (7 built-in presets + dynamic cover accent).
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct MaterialPalette {
     pub is_dark: bool
     pub bg: ui.Color

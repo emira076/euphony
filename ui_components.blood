@@ -159,15 +159,6 @@ pub fn maple_top_bar(mut v: ui.View<Msg>, mut s: AppState, p: MaterialPalette) {
         font: ui.Font.sized(13.5, ui.FACE_REGULAR)
         pad: ui.Insets.xy(4.0, 2.0)
     })
-    let kbd_st = v.style(ui.Style {
-        bg: .Some(p.surface_container)
-        border_w: 1.0
-        border: .Some(p.border)
-        color: .Some(p.text_muted)
-        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
-        radius: 4.0
-        pad: ui.Insets.xy(6.0, 2.0)
-    })
     let acct_pill = v.style(ui.Style {
         bg: .Some(if s.account.signed_in { p.surface_container } else { p.primary })
         hover_bg: .Some(if s.account.signed_in { p.surface_elevated } else { p.primary.with_alpha(0.88) })
@@ -485,11 +476,6 @@ priv fn queue_compact_row(
     let t_st = v.style(ui.Style {
         font: ui.Font.sized(13.5, if is_current { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
         color: .Some(p.text)
-    })
-    let a_st = v.style(ui.Style {
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
-        color: .Some(p.text_muted)
-        hover_color: .Some(p.text)
     })
     v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center, style: row_st }) { mut v =>
         if v.hover_within(v.scope_id()) {
@@ -1986,11 +1972,6 @@ pub fn song_row_with_play(
     let sub_st = v.style(ui.Style {
         font: ui.Font.sized(12.5, ui.FACE_REGULAR)
         color: .Some(p.text_muted)
-    })
-    let ar_link_st = v.style(ui.Style {
-        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
-        color: .Some(p.text_muted)
-        hover_color: .Some(p.text)
     })
     let icon_btn_st = v.style(ui.Style {
         radius: 16.0
